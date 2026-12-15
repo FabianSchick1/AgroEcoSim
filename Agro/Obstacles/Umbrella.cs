@@ -10,6 +10,7 @@ namespace Agro;
 public partial class Umbrella : IObstacle
 {
     public string Name { get; }
+    public ObstacleTag Tag => new(ObstacleCategory.Generic);
     public readonly float Radius;
     public readonly float Height;
     public readonly float Thickness;

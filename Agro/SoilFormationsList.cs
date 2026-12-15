@@ -255,9 +255,10 @@ public partial class SoilFormationsList : ISoilFormation
 				//One obstacle per named object: a leaf area index is reported per obstacle, and the
 				//OBJ group name is what a request selects by. The parser already triangulated every
 				//face, so quads are kept instead of being silently dropped.
+				var tag = new ObstacleTag(ObstacleCategory.Facade, ObjectId: groupName);
 				var obstacle = groupTriangles?.Count > 0
-					? new MeshObstacle(groupName, vertices, groupTriangles)
-					: new MeshObstacle(groupName, vertices, MeshObstacle.Triangulate(polygons));
+					? new MeshObstacle(groupName, vertices, groupTriangles, tag)
+					: new MeshObstacle(groupName, vertices, MeshObstacle.Triangulate(polygons), tag);
 				if (obstacle.TriangleCount == 0)
 					continue;
 

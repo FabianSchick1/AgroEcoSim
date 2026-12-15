@@ -24,21 +24,24 @@ public partial class MeshObstacle : IObstacle
     const int MaxTrianglesPerSurface = 255;
 
     public string Name { get; }
+    public ObstacleTag Tag { get; }
 
     readonly Vector3[] PointData;
     readonly int[] IndexData;
     readonly ArraySegment<byte> PrimitiveDataClustered;
     readonly ArraySegment<byte> PrimitiveDataInterleaved;
 
-    public MeshObstacle(string name, IList<Vector3> sourceVertices, IReadOnlyList<Vector3i> triangles)
-        : this(name, sourceVertices, Flatten(triangles)) { }
+    public MeshObstacle(string name, IList<Vector3> sourceVertices, IReadOnlyList<Vector3i> triangles, ObstacleTag tag = default)
+        : this(name, sourceVertices, Flatten(triangles), tag) { }
 
     /// <param name="name">Name of the source object.</param>
     /// <param name="sourceVertices">Shared vertex buffer of the whole scene.</param>
     /// <param name="triangleIndices">Flat triple-wise indices into <paramref name="sourceVertices"/>.</param>
-    public MeshObstacle(string name, IList<Vector3> sourceVertices, IReadOnlyList<int> triangleIndices)
+    /// <param name="tag">What the object is and which dataset it came with.</param>
+    public MeshObstacle(string name, IList<Vector3> sourceVertices, IReadOnlyList<int> triangleIndices, ObstacleTag tag = default)
     {
         Name = name ?? string.Empty;
+        Tag = tag;
 
         var remap = new Dictionary<int, int>(triangleIndices.Count);
         var points = new List<Vector3>(triangleIndices.Count);

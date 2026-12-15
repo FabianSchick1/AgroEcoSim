@@ -10,6 +10,7 @@ namespace Agro;
 public partial class Wall : IObstacle
 {
     public string Name { get; }
+    public ObstacleTag Tag => new(ObstacleCategory.Generic);
     public readonly float Length;
     public readonly float Height;
     public readonly float Thickness;
