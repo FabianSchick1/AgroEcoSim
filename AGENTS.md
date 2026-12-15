@@ -358,6 +358,235 @@ for the whole run while it grew normally in memory. That failure looks exactly
 like "it never germinates", and it is invisible to a probe that reads
 `PlantFormation2.AG` directly instead of the exported scene. Probe the export.
 
+## Environment layers: imported surroundings
+
+The scene can carry imported datasets beside the field: surrounding buildings so far, with
+trees, roads, surfaces and terrain to follow. **The buildings are the yardstick.** They are
+metric and true to the compass, so nothing about them is scaled or rotated; every later dataset
+is placed against them.
+
+- **Coordinates.** The scene stays metres, Y up, +X east, -Z north. A point at easting E,
+  northing N, height H goes to `(E - OriginE, H - OriginH, -(N - OriginN))` - a pure rotation,
+  the same mapping the OBJ import calls `RH_rightPX_upPZ`. `GeoReferenceRequest` holds the
+  origin, one per scene, in doubles: a Gauss-Krueger northing is around 340,000 m, where a
+  float resolves three centimetres. The origin is subtracted before anything becomes a float.
+- **Code.** `Agro/Environment/`: `CityGmlReader` (streaming, CityGML 1.0/2.0 by local name),
+  `PolygonTriangulator` (ear clipping with hole bridges), `EnvironmentDataset` (parsed, still
+  in the source system), `GeoProjection` (EPSG code and conversion to WGS84 for the site),
+  `EnvironmentLayerSerializer` (the blob `BinaryReader.readEnvironmentLayer` reads).
+- **Tags.** `IObstacle.Tag` is an `ObstacleTag(Category, Layer, ObjectId)`. Wall and umbrella
+  are `Generic`, what an imported field model leaves behind is `Facade`, a city model's
+  buildings are `Building`, one obstacle each, named `Building_<id>`. `ObstacleCategory`'s order
+  is on the wire and mirrored in `ThreeFrontend/src/helpers/ObstacleCategory.ts`.
+- **Named by hash, not by connection.** `POST /Simulation/environment` parses the file, files
+  its source in the run store (`models/<sha>.env.gz`) and answers with the layer blob;
+  `GET /Simulation/environment/{hash}` serves it again. The request carries
+  `Environment: [{ Hash, Kind, Simulate, Excluded, FacadeBuildings }]`, so a stored request
+  rebuilds its run without the socket that uploaded the file. `EnvironmentBuffer` holds the
+  parsed form (LRU by bytes); a miss re-parses from the store.
+- **A missing dataset refuses the run**, in `Create` and in `Resume`, and in
+  `Initialize.AddEnvironment` itself. Running without the buildings a request names would
+  complete, look plausible and be filed under that request.
+- **Retention.** `RunRecord.EnvironmentHashes` puts a run's datasets in the model collector's
+  reference set. They are recoverable from `request.json`, so an adopted store needs no
+  sidecar for them. The collector globs `*.gz` in `models/`.
+- **Frontend.** An `EnvironmentLayer` owns one `Obstacle('mesh')` with a group per object, so
+  mapping, picking and drawing treat it like the facade. Per-object visibility is the third
+  range of `obstacleMappingGeometry` (`[context | measured | hidden]`): no geometry is
+  re-registered when a building is switched off. Hover, selection and the facade mark are
+  extra instances with an index range; a hover uploads nothing. `core/GroupPicker` resolves a
+  pick on the merged mesh to one object.
+
+### What the first city tile showed
+
+Vienna tile 105080 (CityGML 1.0, EPSG:31256, 80 buildings, 406 solids, 16 MB):
+
+- **Every polygon is in the file twice**, once in `lod2Solid` and once under `boundedBy`. The
+  thematic copy is read; the solid only for a part that classified nothing.
+- **Fan triangulation is wrong here.** About 4,300 of 9,200 surfaces have more than four
+  corners, many are concave, 66 carry 131 holes. Ear clipping reproduces the file's own
+  `Flaeche` attribute to a ratio of 1.000003 over 840,106 m2, and 1.000000 over the surfaces
+  with holes.
+- **Clipping a collinear corner leaves a T-junction.** Dropping corners on a straight edge left
+  20 of 80 buildings watertight with 1,002 irregular edges; keeping them until nothing else is
+  left gives 69 of 80 and 28. The rest are parts that share a wall.
+- **Nine "walls" are a single vertical line.** They are dropped and counted
+  (`DegeneratePolygons`), not triangulated.
+- **Do the projection, not the arithmetic.** A back-of-envelope latitude on the wrong ellipsoid
+  put this tile 600 m too far south. The conversion (inverse transverse Mercator on Bessel,
+  then EPSG:1618 to WGS84) puts its centre at 48.2004 N, 16.3688 E.
+- Parse 0.2 s, triangulate and weld 40 ms, 18 MB allocated, 36,198 triangles, 650 KiB blob.
+
+### Traps
+
+- **`type !== 'mesh'` meant "not the facade" in four places** (the `terrain` handler,
+  `restoreStoredTerrain` twice, the stored-request restore). A building layer is a mesh too and
+  each of them would have thrown it away. They test `category` now.
+- **An environment layer carries `ExcludeFromGI`.** The voxel grid is fitted to what is
+  injected; a 575 m tile at the fixed cell budget is a 2.6 m cell and the plants' shadows are
+  gone. So buildings cast no shadow in the VIEWPORT. The simulation's light (render mode 3)
+  traces them exactly.
+- **`CAMERA_FAR` is 500 and the orbit radius is capped at half of it.** `appstate.cameraFar`
+  grows only when a layer reaches further, so a scene without one keeps the historical depth
+  range: default-scene stills are byte-identical before and after on both backends.
+- **A layer's base instance has no `DepthBias`.** Its highlights use the mapping bias, which a
+  slope-scaled bias on the base out-bids on any wall seen at an angle.
+- **three raycasts invisible meshes.** A layer switched off is filtered out of the pick.
+- **Only the .NET 10 runtime is installed on the development machine.** A probe built for
+  net8.0 needs `DOTNET_ROLL_FORWARD=LatestMajor`, and so does the AgroServer build, whose
+  codegen step runs `dotnet run --framework net8.0`.
+- **A 404 on `/Simulation/environment` is an old server**, not a bad file. The UI says so.
+
+### Trees and terrain
+
+Same layer structure, one obstacle per object (`Tree_<BAUM_ID>`, `Terrain_E2800_N339600`). What
+changed underneath: a parsed FILE is now an `IEnvironmentSource` (`CityGmlSource`,
+`TreeCatalogSource`, `TerrainTinSource`, detected from the bytes, not from the `kind` a request
+claims), and the `EnvironmentDataset` everything downstream reads is BUILT from it for a layer:
+`source.Build(extent, ground, crs)`. `EnvironmentBuffer` caches both, the built layer keyed by
+`hash | extent | ground | crs`.
+
+- **Extent.** Trees and terrain are cut to the loaded building layers' envelope plus 50 m,
+  computed in the frontend at import and carried as `EnvironmentLayerRequest.Extent`. The tree
+  catalogue is all of Vienna (233,727 trees, WGS84); 1,066 fall inside tiles 105079 + 105080.
+- **Ground is a reference, not baked in.** `EnvironmentLayerRequest.Ground` names the datasets a
+  layer stands on, terrain first, buildings as the fallback (`GroundModel`: TIN by barycentric
+  lookup, else the nearest building plinth vertex). Loading or removing terrain re-fetches the
+  tree layers with the new ground (`appstate.refreshGrounded`); a stored request rebuilds the
+  heights it ran with. The ground hashes are in the collector's reference set, and a run whose
+  ground is gone is refused like one whose dataset is gone.
+- **Category switches.** `appstate.categorySwitches` holds `show`/`sim` per category; a layer is
+  simulated only when its category AND the layer are, which is what `Simulate` in the request
+  says. Defaults: buildings and trees simulated, terrain shown but not simulated (flat site:
+  nothing the sky model does not already cover, and a surface a few centimetres above a field's
+  soil would darken every seedling - the same trap as the one-sided terrain occlusion).
+- **Trees are coloured per vertex** (`Obstacle.vertexAlbedo`: lit vertex colours, `IFlags.VertexColors`
+  on WebGPU, `vertexColors` on the Lambert material in three): brown trunks, crowns in a green
+  picked per tree (darker for conifer genera, lighter for "Jungbaum"), darker towards the bottom.
+  Per-tree highlight instances were the other option and would have meant a thousand draws and
+  index slices rebuilt on every hover. Such a layer is left out of obstacle-mapping paint, which
+  writes the same colour array and would leave the trees grey after the mapping is switched off.
+- **Crowns are opaque** ellipsoids (icosphere level 1, 80 triangles) on a six-sided trunk, sized
+  from the class CODE midpoints of `BAUMHOEHE` and `KRONENDURCHMESSER`; eleven records pair a
+  code with another class's text. Vertical semi-axis min(D/2, 0.35 H), top at H.
+
+What the data showed:
+
+- **The DXF carries no coordinate system and claims inches** (`$INSUNITS` 1). It is GK East in
+  metres above Wiener Null. The check is geometric: a terrain that does not reach the buildings is
+  refused, and `GET /environment/{hash}/report?check=` compares the TIN under every plinth: 198
+  buildings, median |plinth - TIN| 0.17 m, p90 0.51 m, signed median -0.15 m. At the FAV11 wall
+  the TIN reads 18.80 m against `OriginH` 18.63.
+- **Sheet 45_2 ends at N 340,000**, so the northern half of tile 105080 has no terrain: 185 of
+  1,066 trees stand on the TIN and the rest on building plinths. The report says which.
+- The TIN has 317,014 triangles and 159,301 vertices after welding, no non-manifold edge; 12,082
+  triangles in 42 cells of 100 m fall inside the two tiles. Parse 0.35 s, trees 0.75 s.
+- A crown 5 m south of a Geranium (13 m tree, 8 m crown) leaves 0.77 of the open-field leaf
+  irradiance over 100 days from 1 June; 5 m north 1.00, 400 m away 1.00.
+
+### Roads and surfaces (Flächen-Mehrzweckkarte)
+
+`FmzkSource` reads the Stadt Wien FMZK as the Shapefile ZIP it is downloaded in (`.shp` polygons,
+`LAYER` from the `.dbf`). One file is two layers: `kind=roads` (Fahrbahn, Gehsteig, Gehweg/Radweg,
+Zebrastreifen, Ruhender Verkehr, Gleiskörper, ...) and `kind=surfaces` (Befestigte Fläche,
+Innenhof, Grünfläche, Wiese, Wald, Gewässer, ...). Buildings, walls, stairs and street furniture are
+left out: LOD2 already has them. The KIND is part of the layer's identity everywhere - the
+buffer's cache key, `Initialize.AddEnvironment`'s match, the frontend's replace-by-identity and
+the session's blob map (`hash:kind`) - because both layers share one source hash. One drop in
+either section fetches the other layer too. Both default to `sim` off; they are drawn only.
+
+- One object per class (`Road_Fahrbahn`), coloured per class in the vertex colours
+  (`Obstacle.vertexAlbedo`), so the layer stays one mesh and one draw.
+- **Polygons are clipped to the extent.** A Fahrbahn polygon is a whole connected street network;
+  keeping every polygon that touches the extent drew streets hundreds of metres past the buildings.
+- **Draped by longest-edge bisection to 12 m, and only where there is terrain.** Uniform
+  subdivision turned the long ear-clipped slivers into 1.07 M triangles for 0.19 km2. Against the
+  real TIN, 8 m keeps 99 % within 6 cm at 640k triangles, 12 m within 9 cm at 330k, 15 m within
+  12 cm at 275k. Lifted 10 cm. Without terrain a polygon takes ONE height, the median of the
+  nearest plinths at its corners; per-vertex plinths stepped roads up and down between buildings.
+- **Sheet 35_4 does not cover FAV11** (it is N 340,000-342,500; FAV11 is at N 339,606). FAV11 needs
+  sheet 45_2, the same sheet as the terrain. Over the north of tile 105080 sheet 35_4 gives 12 road
+  classes (78k triangles) and 5 surface classes (26k), all at plinth height, because the terrain
+  sheet ends where it begins.
+
+### Rendering cost with every layer loaded
+
+Measured with both tiles, trees, terrain, roads, surfaces and the FAV11 facade (2.2 M triangles) on
+the WebGL backend, which `auto` uses on the Environment tab. Main-thread time for 80 mouse moves:
+hovering 3,350 ms -> 120 ms, orbiting 23,200 ms -> 110 ms. Three causes, all fixed:
+
+- **Highlights recompiled shaders.** `syncHighlights` rebuilt its child meshes wholesale on every
+  hover and disposed their materials, which released the program and made three compile it again
+  (`getProgramInfoLog` was 14 s of an orbit). Children are now reused, materials are cached per
+  colour, index slices per layout, and nothing changes unless the highlight list does.
+- **three raycast every triangle.** Mesh obstacles whose groups cover all their indices (layers,
+  facade) are picked through `GroupPicker`'s object boxes (`ThreeRenderer.pickGrouped`); highlight
+  children do not raycast at all.
+- **A pick per mouse event, also while orbiting.** `RendererHost` coalesces hover picks to one per
+  animation frame and skips them while a button is down unless something is grabbed.
+
+Roads and surfaces are coloured per vertex like the trees, instead of one overlay per class drawn
+over the same triangles. GPU frame time could not be measured here (SwiftShader).
+
+### Aligning the facade model to the buildings
+
+The facade OBJ carries no georeference; `fav11_site_reference.json`, exported beside it, carries a
+latitude, longitude and a manual azimuth. **The facade keeps its own axes and the buildings move.**
+Plants, trays, seeds (`fav11_seeds_*.json` are in OBJ coordinates) and the field all live in the
+facade frame: +X along the wall, +Z out of it (OBJ -Y, mapped by `RH_rightPX_upPZ`), Y = 0 at
+street level. `GeoReferenceRequest.Rotation` is the grid bearing of the scene's -Z, applied to the
+datasets in `EnvironmentDataset.ToScene` and on the frontend as `Obstacle.rotationY` in the layer's
+model matrix; the site's `AzimuthBase` takes the same number with offset `Backward`, so the sun turns
+with the buildings. Rotation 0 is the previous behaviour, bit for bit.
+
+`POST /Simulation/environment/align` (`Agro/Environment/FacadeAlignment.cs`) takes the facade's X
+extent and wall plane (`helpers/FacadeAlignment.facadeShape`: the area-weighted median Z of the
++Z-facing triangles), the reference position and facing, and optionally the marked facade
+buildings. It collects the vertical wall triangles within 40 m of the reference, joins adjacent
+ones of the same direction into runs, picks the run nearest the reference, centres the model on
+the reference and clamps it into the run, then refits the wall plane over the model's span. The
+wall's direction is what is applied; the reference facing only tells walls apart.
+
+What FAV11 showed:
+
+- **The reference point is on the wall, not at the model origin.** It lies 1.06 m inside the
+  Favoritenstrasse front of building 094975 (tile 105079, not 105080), at x = 27.6 m of the
+  model. Taken as the origin, the 37.7 m model would have run 28 m past the building's corner.
+- **The manual azimuth is 15 degrees off.** 254.6 against a wall facing 240.13.
+- **The front is not one plane.** It turns from 238.3 to 241 degrees over 66 m. Clustering walls
+  against one seed plane split it at about 50 m, and the model landed 7 m beside the reference;
+  linking neighbouring triangles instead keeps the whole front as one run.
+- **The fit is tight where it matters.** Over the model's span the LOD2 wall deviates 7.7 cm rms
+  from a plane; the building corner meets the model's end at 4 cm; the next LOD2 part boundary is
+  0.4 to 1.1 m beyond the model's other end, where a 37.7 m facade on a 38.1 m part predicts it.
+- **Height is an assumption.** Y = 0 is put on the wall's ground (18.63 m above Wiener Null,
+  175.31 m above sea level). The site reference says 196.4 m, which matches nothing in the city
+  model; the model's own levels (ground floor slab at 4.6 m) say Y = 0 is the street.
+- Without a reference position the marked building's longest run wins, which for 094975 is a
+  91 m wall facing 338 degrees. The reference position is what pins the model.
+- The marked facade building is coplanar with the model's back wall, so its highlight covers the
+  wall panels in a face-on view. Hide the building to look at the model alone.
+
+### Regression scenarios
+
+| Scenario | Purpose | Expected signal |
+| --- | --- | --- |
+| Tile 105080 through `CityGmlReader` and `EnvironmentDataset` | Parser and triangulation | 80 buildings, 406 parts, 7,779 / 1,015 / 406 surfaces, 9 degenerate; no forced ears; triangulated area over declared `Flaeche` within 1e-5; envelope equal to the file's |
+| Same tile, anchor to WGS84 | Georeference | 48.2004 N, 16.3688 E |
+| One Geranium, 100 days from 1 June, 4 h, render mode 3, azimuth offset Backward; a 20 m block 5 m south, 5 m north, 420 m away | Buildings shade | Summed leaf irradiance 0.54, 1.02 and 1.00 of the open field |
+| 16 plants inside the tile, 100 days, parallel against sequential tick | Reproducibility | Byte-identical frames |
+| Request naming a dataset the server does not hold | No silent fallback | Refused; a display-only layer (`Simulate: false`) still runs |
+| `tools/visual/environment.mjs`, both backends | Layer in the viewport | Upload, site and far plane follow; layer off removes it; one building off changes a bounded region and back is identical; hover uploads nothing; stored run reopens and resumes with its layer |
+| Unreferenced and referenced `.env.gz`, both older than the grace | Collector | Only the unreferenced one is deleted |
+| Tiles 105079 and 105080, FAV11 OBJ, `fav11_site_reference.json`, `FacadeAlignment.Align` | Facade alignment | Building 094975, wall facing 240.13, rotation 60.13, end gap 0, model x 27.56 at the reference, plane deviation under 0.1 m, ground 18.63 |
+| `tools/visual/facadealign.mjs` (serve `tile79.gml`, `tile80.gml`, `facade.obj`, `site.json` beside the build) | Alignment in the viewport | Building wall on the facade plane, corner within 0.3 m of the model's end, nothing in front of the facade, sun azimuth equal to the rotation, request carries it |
+| `BAUMKATOGDA_ALL.json` and `45_2_dgm_tin.dxf` cut to tiles 105079 + 105080 (+50 m) | Trees and terrain | 1,066 trees, ~98,000 triangles, no vertex below its ground; 42 terrain cells, 12,082 triangles; plinth check median under 0.3 m |
+| `35_4_fmzk.zip` cut to tiles 105079 + 105080 (+50 m), and draped on the real TIN shifted under it | Roads and surfaces | 12 road and 5 surface classes; every vertex inside the extent; all triangles face up; draped p1/p99 within 0.1 m of the TIN |
+| Geranium, 100 days from 1 June, 4 h, render mode 3, one 13 m tree 5 m south / north / 400 m away | Trees shade | 0.77 / 1.00 / 1.00 of the open field |
+| 16 plants and 3 trees, parallel against sequential tick | Reproducibility | Identical frames |
+| `tools/visual/environmentlayers.mjs` (serve `tile79.gml`, `tile80.gml`, `trees.json`, `terrain.dxf`, `fmzk.zip`, `facade.obj`, `site.json`) | Trees, terrain, roads in the viewport | One FMZK drop gives roads and surfaces, coloured, not simulated; Trees refused before buildings; trees move onto the terrain when it arrives (bases on the TIN within 1 cm); category `show` off removes, on is identical; terrain not simulated by default; picking hits a tree; a stored run reopens with all layers |
+| Layer placed with a rotation, `tests/environmentLayer.test.ts` | Frontend and server agree | Every vertex through the model matrix equals `toScene`; rotation 0 gives the identity; picking a rotated layer finds the object |
+
 ## Useful code map
 
 - `Agro/Plant/PlantFormation.cs` — plant-level resource distribution and age.

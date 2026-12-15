@@ -52,3 +52,6 @@ runstore/
 # The species codegen builds itself (and Agro) in here, deliberately apart from everyone else's
 # bin/obj - see the GenerateSpeciesTypescript target in AgroServer.csproj.
 SchemeGenerator/artifacts/
+
+# Imported environment datasets (city models, scans). Loaded through the UI, never committed.
+/Data/
