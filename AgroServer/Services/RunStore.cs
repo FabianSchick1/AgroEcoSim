@@ -150,6 +150,19 @@ public interface IRunStore
     bool TryReadFieldModel(string hash, out string objSource);
 
     /// <summary>
+    /// Files the source of an uploaded environment dataset - a city model - under its content
+    /// hash, beside the field models and under the same retention rules: kept while a stored run
+    /// names it, collected like an unused OBJ otherwise. Returns false when it could not be stored,
+    /// in which case the dataset lives only as long as the server's memory of it.
+    /// </summary>
+    bool StoreEnvironmentSource(string hash, byte[] source);
+
+    /// <summary>The source behind an environment hash, for rebuilding a stored run's surroundings.</summary>
+    bool TryReadEnvironmentSource(string hash, out byte[] source);
+
+    bool HasEnvironmentSource(string? hash);
+
+    /// <summary>
     /// Whether a run's optional files are present, without reading them.
     ///
     /// A listing has to say whether a run can be re-run, drawn with its trays, or have its
@@ -229,6 +242,11 @@ public sealed class RunSpec
     public bool FieldItemRegexMaterial { get; init; }
     public float FieldResolution { get; init; }
 
+    /// <summary>Content hashes of the environment datasets the run was built with.</summary>
+    public string[]? EnvironmentHashes { get; init; }
+    /// <summary>Obstacles of category Building in the built world.</summary>
+    public uint Buildings { get; init; }
+
     public string? ParentRunId { get; init; }
 }
 
@@ -298,6 +316,18 @@ public class RunRecord
     public string? FieldItemRegex { get; set; }
     public bool FieldItemRegexMaterial { get; set; }
     public float FieldResolution { get; set; }
+
+    /// <summary>
+    /// Content hashes of the environment datasets (city models) this run was built with, or null.
+    ///
+    /// They are what keeps those sources from being collected. Unlike the field model's hash they
+    /// ARE in request.json - an environment layer is named by its hash there - so a store adopted
+    /// from its directories recovers them in <see cref="RunStore.Reconcile"/> without a sidecar.
+    /// </summary>
+    public List<string>? EnvironmentHashes { get; set; }
+    /// <summary>Surrounding buildings in the built world. 0 for a run without any, and for one
+    /// stored before they were counted.</summary>
+    public uint Buildings { get; set; }
 
     /// <summary>
     /// Which shape of metadata this row was written with.
@@ -658,6 +688,9 @@ public class RunStore : IRunStore, IDisposable
                     run.FieldItemRegexMaterial = request.FieldItemRegexMaterial ?? false;
                     run.FieldResolution = request.FieldResolution ?? 0;
                     run.Deterministic = request.Deterministic ?? run.Deterministic;
+                    //The request names every environment dataset by its hash, so the reference
+                    //set that protects those sources is rebuilt from here.
+                    run.EnvironmentHashes = EnvironmentHashesOf(request);
                     //Lineage survives in the request because the client sends it there. Without
                     //this an adopted child stops pinning its parent against eviction.
                     run.ParentRunId = string.IsNullOrEmpty(request.ParentRunId) ? null : request.ParentRunId;
@@ -724,6 +757,21 @@ public class RunStore : IRunStore, IDisposable
     string TerrainMetaPath(string runId) => Path.Combine(RunDir(runId), "terrain.json");
     string CheckpointPath(string runId) => Path.Combine(RunDir(runId), "checkpoint.bin.gz");
     string ModelPath(string hash) => Path.Combine(ModelsDir, $"{hash}.obj.gz");
+    /// <summary>An environment dataset's source. Beside the field models, so one collector and one
+    /// budget cover both; the extension only says which kind of file it is.</summary>
+    string EnvironmentPath(string hash) => Path.Combine(ModelsDir, $"{hash}.env.gz");
+
+    /// <summary>The hashes a request's environment layers name, or null when it has none.</summary>
+    public static List<string>? EnvironmentHashesOf(SimulationRequest? request)
+    {
+        if (request?.Environment == null || request.Environment.Length == 0) return null;
+        var result = new List<string>();
+        foreach (var layer in request.Environment)
+            foreach (var hash in (layer.Ground ?? []).Prepend(layer.Hash))
+                if (!string.IsNullOrEmpty(hash) && IsSafeId(hash) && !result.Contains(hash, StringComparer.OrdinalIgnoreCase))
+                    result.Add(hash.ToLowerInvariant());
+        return result.Count > 0 ? result : null;
+    }
 
     /// <summary>Files how this run's terrain was built, beside the run. Best-effort.</summary>
     void WriteTerrainMeta(string runId, RunSpec spec)
@@ -783,6 +831,8 @@ public class RunStore : IRunStore, IDisposable
                 FieldItemRegex = spec.FieldItemRegex,
                 FieldItemRegexMaterial = spec.FieldItemRegexMaterial,
                 FieldResolution = spec.FieldResolution,
+                EnvironmentHashes = spec.EnvironmentHashes?.Length > 0 ? [.. spec.EnvironmentHashes] : null,
+                Buildings = spec.Buildings,
                     ParentRunId = spec.ParentRunId,
                 MetadataVersion = CurrentMetadataVersion,
             });
@@ -1368,6 +1418,73 @@ public class RunStore : IRunStore, IDisposable
         }
     }
 
+    public bool HasEnvironmentSource(string? hash) =>
+        !Disabled && !string.IsNullOrEmpty(hash) && IsSafeId(hash) && File.Exists(EnvironmentPath(hash));
+
+    public bool StoreEnvironmentSource(string hash, byte[] source)
+    {
+        if (Disabled || !IsSafeId(hash) || source.Length == 0) return false;
+        try
+        {
+            var path = EnvironmentPath(hash);
+            //The same dance as StoreFieldModel, for the same reason: the existence check is the
+            //dedup, and it has to be atomic against the collector deciding whether to delete
+            //this very file. The touch restarts the grace period from the last time it mattered.
+            lock (MetadataLock)
+            {
+                if (File.Exists(path))
+                {
+                    try
+                    {
+                        File.SetLastWriteTimeUtc(path, DateTime.UtcNow);
+                        return true;
+                    }
+                    catch (FileNotFoundException) { /* collected underneath us; write it again */ }
+                    catch (DirectoryNotFoundException) { /* ditto */ }
+                }
+            }
+
+            var temp = $"{path}.{Guid.NewGuid():N}.tmp";
+            using (var output = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var gz = new GZipStream(output, CompressionLevel.Optimal))
+                gz.Write(source, 0, source.Length);
+            lock (MetadataLock) File.Move(temp, path, overwrite: true);
+
+            Console.WriteLine($"RunStore: stored environment dataset {hash[..Math.Min(12, hash.Length)]} ({Size(source.Length)} of source, {Size(new FileInfo(path).Length)} on disk).");
+            return true;
+        }
+        catch (Exception e)
+        {
+            Console.Error.WriteLine($"RunStore: could not store the environment dataset: {e.Message}");
+            return false;
+        }
+    }
+
+    public bool TryReadEnvironmentSource(string hash, out byte[] source)
+    {
+        source = [];
+        if (Disabled || !IsSafeId(hash)) return false;
+        var path = EnvironmentPath(hash);
+        if (!File.Exists(path)) return false;
+        try
+        {
+            using var input = File.OpenRead(path);
+            using var gz = new GZipStream(input, CompressionMode.Decompress);
+            using var buffer = new MemoryStream();
+            gz.CopyTo(buffer);
+            source = buffer.ToArray();
+            //Read because something is about to use it; that is what "still in use" means to the
+            //collector's grace period.
+            try { File.SetLastWriteTimeUtc(path, DateTime.UtcNow); } catch { /* best effort */ }
+            return true;
+        }
+        catch (Exception e)
+        {
+            Console.Error.WriteLine($"RunStore: could not read environment dataset {hash}: {e.Message}");
+            return false;
+        }
+    }
+
     public RunRecord? GetRun(string runId)
     {
         if (Disabled || !IsSafeId(runId)) return null;
@@ -1633,14 +1750,25 @@ public class RunStore : IRunStore, IDisposable
                 .Select(x => x.FieldModelHash)
                 .Where(x => !string.IsNullOrEmpty(x))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            //Environment datasets live in the same directory and are protected the same way: a
+            //run that names one by hash holds it. Leaving these out would have the first sweep
+            //delete the buildings of every stored run that has them.
+            foreach (var run in all)
+                if (run.EnvironmentHashes != null)
+                    foreach (var hash in run.EnvironmentHashes)
+                        if (!string.IsNullOrEmpty(hash)) referenced.Add(hash);
 
             var now = DateTime.UtcNow;
             var loose = new List<(string Path, string Hash, long Size, DateTime Touched)>();
             long referencedBytes = 0;
-            foreach (var file in Directory.EnumerateFiles(ModelsDir, "*.obj.gz"))
+            //Every kind of stored source: field models (.obj.gz) and environment datasets
+            //(.env.gz). The hash is the name up to its first dot.
+            foreach (var file in Directory.EnumerateFiles(ModelsDir, "*.gz"))
             {
                 var hash = Path.GetFileName(file);
-                hash = hash[..^".obj.gz".Length];
+                var dot = hash.IndexOf('.');
+                if (dot <= 0) continue;
+                hash = hash[..dot];
                 var info = new FileInfo(file);
                 if (referenced.Contains(hash)) { referencedBytes += info.Length; continue; }
                 loose.Add((file, hash, info.Length, info.LastWriteTimeUtc));
@@ -1712,7 +1840,7 @@ public class RunStore : IRunStore, IDisposable
     ///
     /// <see cref="StoreFieldModel"/> writes beside the target and moves into place, so an
     /// interrupted upload leaves a <c>.tmp</c> that nothing references and that the collector never
-    /// sees - it globs <c>*.obj.gz</c> - while <see cref="ModelBytes"/> counts it. A permanent,
+    /// sees - it globs <c>*.gz</c> - while <see cref="ModelBytes"/> counts it. A permanent,
     /// invisible charge against the budget.
     /// </summary>
     void CollectTempModels()

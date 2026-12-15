@@ -35,6 +35,9 @@ namespace AgroServer.Models;
 [JsonSerializable(typeof(RunResponse[]))]
 [JsonSerializable(typeof(RunDeleteResponse))]
 [JsonSerializable(typeof(StoredTerrainMeta))]
+[JsonSerializable(typeof(FacadeAlignmentRequest))]
+[JsonSerializable(typeof(FacadeAlignmentResult))]
+[JsonSerializable(typeof(EnvironmentReport))]
 // Hub arguments and completion results are resolved by their runtime type.
 [JsonSerializable(typeof(string))]
 [JsonSerializable(typeof(bool))]

@@ -29,7 +29,7 @@ public class SimulationController// : ControllerBase
     }
 
     [RequiresUnreferencedCode("SimulationController")]
-    public static void Map(RouteGroupBuilder api, IConfiguration configuration, ISimulationUploadService uploadService, ITerrainBuffer terrainBuffer, ISeedsBuffer seedsBuffer, IRunStore runStore)
+    public static void Map(RouteGroupBuilder api, IConfiguration configuration, ISimulationUploadService uploadService, ITerrainBuffer terrainBuffer, ISeedsBuffer seedsBuffer, IRunStore runStore, IEnvironmentBuffer environmentBuffer)
     {
         api.MapGet("/", () => Results.Ok());
 
@@ -42,7 +42,7 @@ public class SimulationController// : ControllerBase
         api.MapGet("/run/{runId}", (string runId) =>
         {
             var run = runStore.GetRun(runId);
-            return run == null ? Results.NotFound() : Results.Ok(Describe(runStore, run));
+            return run == null ? Results.NotFound() : Results.Ok(Describe(runStore, environmentBuffer, run));
         });
 
         //Eight bytes per stored frame: the simulated timestep, then the stored size. That is the
@@ -108,7 +108,7 @@ public class SimulationController// : ControllerBase
         //trays, obstacles, size, lineage, and whether the run can be re-run or drawn - is a few
         //hundred bytes; fetching each run separately to find it out would be a request per row.
         api.MapGet("/runs", (int? limit) => Results.Ok(runStore.ListRuns(Math.Clamp(limit ?? 50, 1, 500))
-            .Select(r => Describe(runStore, r)).ToArray()));
+            .Select(r => Describe(runStore, environmentBuffer, r)).ToArray()));
 
         //The request a run was started from, so the client can fork or continue it.
         //
@@ -209,9 +209,13 @@ public class SimulationController// : ControllerBase
 
         api.MapPost("/", (SimulationRequest request) =>
         {
+            IReadOnlyList<EnvironmentDataset>? environment;
+            try { environment = environmentBuffer.Resolve(request); }
+            catch (EnvironmentUnavailableException e) { return Results.Text(e.Message, statusCode: StatusCodes.Status409Conflict); }
+
             var world = !string.IsNullOrWhiteSpace(request.FieldModelKey) && terrainBuffer.TryGetV2(request.FieldModelKey, out var terrain)
-                ? Initialize.World(request, terrain)
-                : Initialize.World(request);
+                ? Initialize.World(request, terrain, environment)
+                : Initialize.World(request, environment);
 
             world.Irradiance.SetAddress(configuration["RendererIPMitsuba"], configuration["RendererPortMitsuba"], configuration["RendererIPTamashii"], configuration["RendererPortTamashii"], request?.RenderMode ?? 0);
 
@@ -247,7 +251,7 @@ public class SimulationController// : ControllerBase
             if (world.ObstacleLight != null)
                 response.ObstacleLightSelection = ObstacleLightSelectionResponse.From(world.ObstacleLight);
 
-            return response;
+            return Results.Ok(response);
         });
 
         api.MapPost("/upload", (SimulationRequest request) =>
@@ -272,6 +276,67 @@ public class SimulationController// : ControllerBase
             //nothing, and collected again when no run refers to it.
             var modelHash = runStore.StoreFieldModel(data);
             return Results.Text(terrainBuffer.Add(data, CoordinateSystem.RH_rightPX_upPZ, modelHash));
+        });
+
+        //An environment dataset: the surrounding buildings, as a CityGML file.
+        //
+        //One round trip and no hub. The answer IS the layer the viewport draws, and it names the
+        //dataset by the hash of its bytes - which is all a later request has to carry, so nothing
+        //here depends on which connection uploaded the file or whether it is still open.
+        api.MapPost("/environment", async (HttpContext context, string? kind, string? name, string? extent, string? ground, string? crs) =>
+        {
+            var maxBodySizeFeature = context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>();
+            if (maxBodySizeFeature != null && !maxBodySizeFeature.IsReadOnly) maxBodySizeFeature.MaxRequestBodySize = 256L * 1024L * 1024L;
+
+            using var buffer = new MemoryStream();
+            await context.Request.Body.CopyToAsync(buffer);
+            if (buffer.Length == 0) return Results.Text("The upload is empty.", statusCode: StatusCodes.Status400BadRequest);
+
+            try
+            {
+                var layer = new EnvironmentLayerKey(null, EnvironmentFormats.ParseExtent(extent), SplitHashes(ground), crs, kind);
+                var entry = environmentBuffer.Add(buffer.ToArray(), kind ?? "buildings", string.IsNullOrWhiteSpace(name) ? "buildings" : name, layer);
+                return Results.Bytes(entry.Blob, "application/octet-stream");
+            }
+            catch (EnvironmentUnavailableException e) { return Results.Text(e.Message, statusCode: StatusCodes.Status409Conflict); }
+            //A file that is not what it claims to be is the uploader's to fix, and the message
+            //says how; it is not a server error.
+            catch (InvalidDataException e) { return Results.Text(e.Message, statusCode: StatusCodes.Status400BadRequest); }
+        });
+
+        api.MapPost("/environment/align", (FacadeAlignmentRequest request) =>
+        {
+            var datasets = new List<EnvironmentDataset>();
+            foreach (var hash in request.Hashes ?? [])
+            {
+                if (!environmentBuffer.TryGet(hash, out var entry))
+                    return Results.Text($"The server no longer has the building layer {hash}. Drop the file again.", statusCode: StatusCodes.Status409Conflict);
+                datasets.Add(entry.Dataset);
+            }
+            try { return Results.Ok(FacadeAlignment.Align(datasets, request)); }
+            catch (InvalidDataException e) { return Results.Text(e.Message, statusCode: StatusCodes.Status400BadRequest); }
+        });
+
+        //The same layer again, for a tab that knows a dataset only by its hash: one reopening a
+        //stored run, or restoring a saved session.
+        api.MapGet("/environment/{hash}", (HttpContext http, string hash, string? extent, string? ground, string? crs, string? kind) =>
+        {
+            EnvironmentLayerKey layer;
+            try { layer = new EnvironmentLayerKey(hash, EnvironmentFormats.ParseExtent(extent), SplitHashes(ground), crs, kind); }
+            catch (InvalidDataException e) { return Results.Text(e.Message, statusCode: StatusCodes.Status400BadRequest); }
+            if (!environmentBuffer.TryGet(layer, out var entry)) return Results.NotFound();
+            //Content-addressed, so it can never change under its name.
+            http.Response.Headers.CacheControl = "private, max-age=86400";
+            return Results.Bytes(entry.Blob, "application/octet-stream");
+        });
+
+        api.MapGet("/environment/{hash}/report", (string hash, string? extent, string? ground, string? crs, string? check, string? kind) =>
+        {
+            EnvironmentLayerKey layer;
+            try { layer = new EnvironmentLayerKey(hash, EnvironmentFormats.ParseExtent(extent), SplitHashes(ground), crs, kind); }
+            catch (InvalidDataException e) { return Results.Text(e.Message, statusCode: StatusCodes.Status400BadRequest); }
+            var report = environmentBuffer.Report(layer, SplitHashes(check));
+            return report == null ? Results.NotFound() : Results.Ok(report);
         });
 
         //probably not needed and not used
@@ -305,7 +370,10 @@ public class SimulationController// : ControllerBase
     /// again, and one stored before terrains were kept cannot be drawn with its trays. Offering
     /// those buttons anyway and failing afterwards is worse than not offering them.
     /// </summary>
-    static RunResponse Describe(IRunStore store, RunRecord run) => new(
+    static string[]? SplitHashes(string? text) =>
+        string.IsNullOrWhiteSpace(text) ? null : text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    static RunResponse Describe(IRunStore store, IEnvironmentBuffer environments, RunRecord run) => new(
         run.Id, run.Status, run.CreatedUtc, run.UpdatedUtc, run.HoursPerTick, run.TotalSteps,
         run.StoredFrames, run.LastStep, run.TotalHours, run.InitialDay, run.Seed, run.RenderMode,
         run.Plants, run.Trays, run.Obstacles, run.Species, run.Analytics, run.Deterministic,
@@ -314,7 +382,9 @@ public class SimulationController// : ControllerBase
         //a stored model the endpoint can rebuild one from.
         store.HasFieldModel(run.FieldModelHash),
         store.HasTerrain(run.Id) || store.HasFieldModel(run.FieldModelHash),
-        store.HasObstacleLight(run.Id), store.HasCheckpoint(run.Id), run.ParentRunId, run.BranchStep);
+        store.HasObstacleLight(run.Id), store.HasCheckpoint(run.Id), run.ParentRunId, run.BranchStep,
+        run.Buildings, run.EnvironmentHashes?.Count ?? 0,
+        run.EnvironmentHashes?.Count > 0 && run.EnvironmentHashes.All(environments.Has));
 
     /// <summary>
     /// Builds a stored run's soil from the field model filed with it, and keeps the result.

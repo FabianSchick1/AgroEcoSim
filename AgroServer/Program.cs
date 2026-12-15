@@ -99,6 +99,12 @@ if (long.TryParse(builder.Configuration["RunStoreModelBytes"], out var modelByte
 builder.Services.AddSingleton<ISimulationUploadService>(simulationUploeadService);
 builder.Services.AddSingleton<ITerrainBuffer>(terainBufferService);
 builder.Services.AddSingleton<IRunStore>(runStoreService);
+//Uploaded environment datasets (city models), by content hash. Above the run store because it
+//files their sources there and reads them back when its own memory of one has gone.
+var environmentBufferService = new EnvironmentBuffer(runStoreService);
+if (long.TryParse(builder.Configuration["EnvironmentCacheBytes"], out var environmentCacheBytes) && environmentCacheBytes > 0)
+    environmentBufferService.CacheBytes = environmentCacheBytes;
+builder.Services.AddSingleton<IEnvironmentBuffer>(environmentBufferService);
 //Resolved through DI rather than constructed here: it needs IHubContext, which only exists
 //after the app is built.
 builder.Services.AddSingleton<ISimulationRunner, SimulationRunner>();
@@ -128,5 +134,5 @@ app.Lifetime.ApplicationStopped.Register(() => runStoreService.Dispose());
 runStoreService.StartMaintenance();
 app.UseCors(Origins);
 app.MapHub<SimulationHub>("/SimSocket").RequireCors(Origins);
-SimulationController.Map(app.MapGroup("/Simulation"), app.Configuration, simulationUploeadService, terainBufferService, seedsBufferService, runStoreService);
+SimulationController.Map(app.MapGroup("/Simulation"), app.Configuration, simulationUploeadService, terainBufferService, seedsBufferService, runStoreService, environmentBufferService);
 app.Run();

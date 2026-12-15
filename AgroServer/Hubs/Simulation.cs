@@ -214,7 +214,11 @@ public class SimulationHub : Hub
 
         //Create, join, then begin. Joining after the loop had started would race it: anything
         //pushed before this connection is in the group goes nowhere.
-        var runId = Runner.Create(request, terrain, Context.ConnectionId);
+        string runId;
+        //A HubException carries its message to the caller whether or not detailed errors are
+        //enabled, and this one tells the user what to do about it.
+        try { runId = Runner.Create(request, terrain, Context.ConnectionId); }
+        catch (EnvironmentUnavailableException e) { throw new HubException(e.Message); }
         try
         {
             await Groups.AddToGroupAsync(Context.ConnectionId, runId);

@@ -101,17 +101,19 @@ public class SimulationRunner : ISimulationRunner
     readonly IHubContext<SimulationHub> Hub;
     readonly IRunStore Store;
     readonly IConfiguration Config;
+    readonly IEnvironmentBuffer Environments;
 
     readonly ConcurrentDictionary<string, RunState> Runs = new();
     readonly ConcurrentDictionary<string, string> ConnectionToRun = new();
     /// <summary>Runs created but not yet begun, so the caller can join their group first.</summary>
     readonly ConcurrentDictionary<string, Func<Task>> Pending = new();
 
-    public SimulationRunner(IHubContext<SimulationHub> hub, IRunStore store, IConfiguration config)
+    public SimulationRunner(IHubContext<SimulationHub> hub, IRunStore store, IConfiguration config, IEnvironmentBuffer environments)
     {
         Hub = hub;
         Store = store;
         Config = config;
+        Environments = environments;
     }
 
     public bool HasRun(string connectionId) => ConnectionToRun.ContainsKey(connectionId);
@@ -177,7 +179,9 @@ public class SimulationRunner : ISimulationRunner
         var lazyPreviews = !(request.ExactPreview ?? false);
         var exportFlags = (request.DownloadRoots ?? false ? ExportFlags.Roots : ExportFlags.None) | ExportFlags.Analytics;
 
-        var world = Initialize.World(request, terrain?.Terrain);
+        //Resolved BEFORE the store is told anything: a dataset the server no longer has throws
+        //here, while there is still no record to leave stuck at "running".
+        var world = Initialize.World(request, terrain?.Terrain, Environments.Resolve(request));
         world.Deterministic = request.Deterministic ?? false;
         // Persist the resolved numerical tolerance so a later replay does not inherit
         // a different default from the server version installed at that time.
@@ -190,6 +194,9 @@ public class SimulationRunner : ISimulationRunner
         //are not in the request at all.
         var plants = 0;
         world.ForEach(formation => { if (formation is PlantFormation2) ++plants; });
+        var buildings = 0;
+        foreach (var obstacle in world.ObstacleList)
+            if (obstacle.Tag.Category == AgentsSystem.ObstacleCategory.Building) ++buildings;
 
         var runId = Store.BeginRun(new RunSpec
         {
@@ -220,6 +227,10 @@ public class SimulationRunner : ISimulationRunner
             //the model was uploaded - not necessarily the one in the request by the time the run
             //started. Rebuilding with the wrong one gives a different set of trays.
             FieldResolution = terrain?.Resolution ?? (request.FieldResolution ?? 0),
+            //Every layer the request names, simulated or only drawn: reopening the run wants
+            //them all back, so all of them have to survive the model collector.
+            EnvironmentHashes = RunStore.EnvironmentHashesOf(request)?.ToArray(),
+            Buildings = (uint)buildings,
             ParentRunId = string.IsNullOrEmpty(request.ParentRunId) ? null : request.ParentRunId,
         });
 
@@ -298,7 +309,14 @@ public class SimulationRunner : ISimulationRunner
         var lazyPreviews = !(extended.ExactPreview ?? false);
         var exportFlags = (extended.DownloadRoots ?? false ? ExportFlags.Roots : ExportFlags.None) | ExportFlags.Analytics;
 
-        var world = Initialize.World(extended, terrain?.Terrain);
+        //The same datasets the run was built with, or it is refused. A checkpoint restored into a
+        //world without its buildings would continue as a different simulation - and would
+        //usually still restore, because the buildings are not part of the saved state.
+        IReadOnlyList<EnvironmentDataset>? environment;
+        try { environment = Environments.Resolve(extended); }
+        catch (EnvironmentUnavailableException e) { reason = e.Message; return null; }
+
+        var world = Initialize.World(extended, terrain?.Terrain, environment);
         world.Deterministic = extended.Deterministic ?? false;
         try { world.RestoreState(state); }
         catch (Exception e)

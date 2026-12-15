@@ -50,7 +50,14 @@ public sealed record RunResponse(
     /// recomputed from its request.</summary>
     bool HasCheckpoint,
     string? ParentRunId,
-    uint? BranchStep);
+    uint? BranchStep,
+    /// <summary>Surrounding buildings in the built world; 0 for none or not recorded.</summary>
+    uint Buildings = 0,
+    /// <summary>Number of environment datasets the run names.</summary>
+    int EnvironmentLayers = 0,
+    /// <summary>Whether every one of them is still held, so the run can be drawn with its
+    /// surroundings and re-run without loading the files again.</summary>
+    bool HasEnvironment = false);
 
 /// <summary>What a refused delete tells the user. A 409 with no body reads as a bug.</summary>
 public sealed record RunDeleteResponse(bool Deleted, string Reason);
