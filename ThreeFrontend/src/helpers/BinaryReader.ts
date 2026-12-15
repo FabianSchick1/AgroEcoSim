@@ -3,6 +3,8 @@ import { Obstacle } from "./Obstacle";
 import { Organs, Primitive, Primitives } from "./Primitives";
 import { BoxTerrainItem, ITerrainItem, MeshTerrainItem } from "./Terrain";
 import type { ObstacleGroup } from "./Obstacle";
+import { ObstacleCategory } from "./ObstacleCategory";
+import type { EnvironmentLayerData, EnvironmentObjectInfo } from "./EnvironmentLayer";
 import { PlantModel, RecordedGeometry } from "./Scene";
 import { registerGeometry } from '../render/core/GeometryStore';
 import { computeVertexNormals } from '../render/core/Geometry';
@@ -551,7 +553,11 @@ export default class BinaryReader {
             const vertices = this.readFloat32Vector(verticesCount * 3);
             const trianglesCount = this.readInt32();
             const faces = this.readInt32Array(trianglesCount);
-            obstacles.push(new Obstacle('mesh', 0, 0, 0, 0, 0, 0, 0, 0, vertices, faces));
+            const obstacle = new Obstacle('mesh', 0, 0, 0, 0, 0, 0, 0, 0, vertices, faces);
+            //What an imported field model leaves behind is the facade, which is what tells it
+            //apart from the mesh of an environment layer when a new model replaces it.
+            obstacle.category = ObstacleCategory.Facade;
+            obstacles.push(obstacle);
         }
 
         //Version 1 appends the group table: the imported obstacles arrive merged into one mesh so
@@ -575,5 +581,57 @@ export default class BinaryReader {
         }
 
         return {terrains: terrains, obstacles: obstacles};
+    }
+
+    readFloat64() {
+        const result = this.view.getFloat64(this.pos, true);
+        this.pos += 8;
+        return result;
+    }
+
+    /**
+     * Reads one environment layer, as `EnvironmentLayerSerializer` in Agro/Environment writes it.
+     *
+     * The layout is documented there. Anchor, envelope and position are DOUBLES: they are
+     * coordinates in a projected system, around 340,000 m for a Viennese northing, and a float
+     * resolves three centimetres there. The mesh is float, relative to the anchor.
+     */
+    readEnvironmentLayer(): EnvironmentLayerData {
+        const version = this.readUInt8();
+        if (version !== 1)
+            throw new Error(`Environment layer version ${version} is not one this build reads.`);
+        const hash = this.readString();
+        const category = this.readUInt8() as ObstacleCategory;
+        const name = this.readString();
+        const crs = this.readString();
+        const anchorE = this.readFloat64(), anchorN = this.readFloat64(), anchorH = this.readFloat64();
+        const envelope: number[] = [];
+        for (let i = 0; i < 6; ++i) envelope.push(this.readFloat64());
+        const latitude = this.readFloat64(), longitude = this.readFloat64();
+
+        const vertexCount = this.readInt32();
+        const positions = this.readFloat32Vector(vertexCount * 3);
+        const indexCount = this.readInt32();
+        const indices = this.readInt32Array(indexCount);
+
+        const objectCount = this.readInt32();
+        const objects: EnvironmentObjectInfo[] = [];
+        for (let i = 0; i < objectCount; ++i) {
+            const id = this.readString();
+            const objectName = this.readString();
+            const vertexFirst = this.readInt32();
+            const vertices = this.readInt32();
+            const indexFirst = this.readInt32();
+            const wall = this.readInt32(), roof = this.readInt32(), ground = this.readInt32(), other = this.readInt32();
+            const height = this.readFloat32();
+            const groundHeight = this.readFloat64();
+            const roofType = this.readString();
+            const parts = this.readInt32();
+            objects.push({
+                id, name: objectName, vertexFirst, vertexCount: vertices, indexFirst,
+                indexCounts: [wall, roof, ground, other], height, groundHeight, roofType, parts,
+            });
+        }
+        return { version, hash, category, name, crs, anchorE, anchorN, anchorH, envelope, latitude, longitude, positions, indices, objects };
     }
 }

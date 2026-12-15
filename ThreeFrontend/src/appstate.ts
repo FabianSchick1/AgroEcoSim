@@ -1,5 +1,5 @@
 import { saveRunArchive, readRunArchive, localArchiveFrame } from "./helpers/RunArchive";
-import { batch, computed, effect, signal } from "@preact/signals";
+import { Signal, batch, computed, effect, signal } from "@preact/signals";
 import { BackendURI } from "./config";
 import BinaryReader from "./helpers/BinaryReader";
 import { PlantModel } from "./helpers/Scene";
@@ -24,6 +24,14 @@ import { IObjImport, Parse } from "./helpers/ObjParser";
 import { BoxTerrainItem, ITerrainItem, MeshTerrainItem } from "./helpers/Terrain";
 import { CoordinateSystem } from "./helpers/CoordinateSystem";
 import { IStoredRun, camelizeTopLevel } from "./helpers/StoredRun";
+import { ObstacleCategory } from "./helpers/ObstacleCategory";
+import {
+    EnvironmentLayer, EnvironmentLayerDescriptor, EnvironmentObject, GeoReference,
+    applyDescriptor, categoryKinds, categoryOfKind, describeLayer,
+} from "./helpers/EnvironmentLayer";
+import { groupBounds, rotateY } from "./render/core/GroupPicker";
+import { FacadeAlignment, FacadeReference, facadeShape, readSiteReference } from "./helpers/FacadeAlignment";
+import { CAMERA_FAR } from "./render/core/Mat4";
 
 interface RetryContext {
     readonly previousRetryCount: number; //The number of consecutive failed tries so far.
@@ -265,7 +273,9 @@ hubConnection.on("terrain", (response: Uint8Array) => {
     const reader = new BinaryReader(binaryTerrain);
     const result = reader.readTerrain();
     st.terrainList = result.terrains;
-    st.obstacles.value = [...st.obstacles.value.filter(x => x.type.value !== 'mesh'), ...result.obstacles];
+    //Only the FACADE is replaced. Filtering on "is a mesh" would also throw away every environment
+    //layer - the surrounding buildings are meshes too, and they do not belong to the field model.
+    st.obstacles.value = [...st.obstacles.value.filter(x => x.category !== ObstacleCategory.Facade), ...result.obstacles];
     st.bumpTerrain();
 })
 
@@ -803,6 +813,14 @@ function refreshHistoryBudget() {
     st.historyBudget.value = historyBudgetBytes(!!st.runId.peek());
 }
 
+const grounded = (category: ObstacleCategory) =>
+    category === ObstacleCategory.Tree || category === ObstacleCategory.Road || category === ObstacleCategory.Surface;
+
+/** Index of `Backward` in AZIMUTH_OFFSETS: a scene whose -Z is north, with no compensation. */
+const AZIMUTH_BACKWARD = AZIMUTH_OFFSETS.findIndex(x => x.label === 'Backward');
+
+const round2 = (value: number) => Math.round(value * 100) / 100;
+
 function exportObstacle(o: Obstacle) {
     const base = { T: o.type.peek(), H: o.height.peek(), D: o.thickness.peek(),
                     P: { X: o.px.peek(), Y: o.py.peek(), Z: o.pz.peek() },
@@ -980,6 +998,61 @@ class State {
 
     obstacles = signal<Obstacle[]>([]);
     obstaclesCount = computed(() => this.obstacles.value.length);
+
+    //ENVIRONMENT
+    /**
+     * Where the scene's origin lies in the coordinate system of its imported environment, or
+     * undefined for a scene with no georeferenced data.
+     *
+     * One per scene, set by the first building layer: the buildings are the yardstick every
+     * other dataset is placed against. Moving it moves where the FIELD stands in the city - each
+     * layer is redrawn at its own offset from it, so nothing is re-uploaded or re-parsed.
+     */
+    geoReference = signal<GeoReference | undefined>(undefined);
+    /** Imported datasets, in the order they were loaded. Their meshes are in `obstacles`. */
+    layers = signal<EnvironmentLayer[]>([]);
+    /** What the last import did, or why it failed. */
+    environmentStatus = signal("");
+    environmentBusy = signal(false);
+    //Terrain stays out of the simulation by default: on a flat site it shades nothing the sky
+    //model does not already account for, and a surface a few centimetres above a field's soil
+    //would put every seedling in the dark.
+    categorySwitches: Record<ObstacleCategory, { visible: Signal<boolean>; simulate: Signal<boolean> }> = {
+        [ObstacleCategory.Generic]: { visible: signal(true), simulate: signal(true) },
+        [ObstacleCategory.Building]: { visible: signal(true), simulate: signal(true) },
+        [ObstacleCategory.Facade]: { visible: signal(true), simulate: signal(true) },
+        [ObstacleCategory.Tree]: { visible: signal(true), simulate: signal(true) },
+        [ObstacleCategory.Road]: { visible: signal(true), simulate: signal(false) },
+        [ObstacleCategory.Surface]: { visible: signal(true), simulate: signal(false) },
+        [ObstacleCategory.Terrain]: { visible: signal(true), simulate: signal(false) },
+    };
+    facadeReference = signal<FacadeReference>({});
+    facadeAlignment = signal<FacadeAlignment | undefined>(undefined);
+    facadeAlignStatus = signal("");
+    facadeAlignBusy = signal(false);
+    /**
+     * Metres to add to a dataset's heights to get metres above sea level, for the site altitude.
+     * Vienna's city model measures from Wiener Null, 156.68 m above the Adriatic.
+     */
+    verticalDatumOffset = signal(156.68);
+    /**
+     * The far plane the viewport needs. The default clears a facade by an order of magnitude and
+     * stops short of a city tile, which is 800 m corner to corner; it only grows once a layer
+     * actually reaches that far, so every scene without one keeps the historical depth range.
+     */
+    cameraFar = computed(() => {
+        const origin = this.geoReference.value;
+        let reach = 0;
+        for (const layer of this.layers.value) {
+            if (layer.isMissing) continue;
+            const e = origin?.originE ?? layer.anchorE, n = origin?.originN ?? layer.anchorN;
+            const dx = Math.max(Math.abs(layer.envelope[0] - e), Math.abs(layer.envelope[3] - e));
+            const dz = Math.max(Math.abs(layer.envelope[1] - n), Math.abs(layer.envelope[4] - n));
+            reach = Math.max(reach, Math.hypot(dx, dz));
+        }
+        //Far enough to stand back and see all of it: the orbit radius is capped at half of this.
+        return reach * 6 > CAMERA_FAR ? Math.ceil(reach * 6 / 100) * 100 : CAMERA_FAR;
+    });
 
     //RENDERING
     //The scene graph belongs to whichever renderer is mounted; appstate holds only the data
@@ -1262,7 +1335,11 @@ class State {
         Species: this.species.peek().map(s => s.serialize()),
 
         Plants: this.seeds.peek().map((p: Seed) => ({ S: p.species.peek(), P: { X: p.px.peek(), Y: p.py.peek(), Z: p.pz.peek() }, F: p.fieldIndex.peek() })),
-        Obstacles: this.obstacles.peek().map((o: Obstacle) => exportObstacle(o)),
+        //An environment layer's mesh is not one of these: it is named under Environment by the
+        //hash of its dataset, and the server builds its obstacles itself.
+        Obstacles: this.obstacles.peek().filter((o: Obstacle) => !o.layer).map((o: Obstacle) => exportObstacle(o)),
+        GeoReference: this.geoReferenceRequest(),
+        Environment: this.environmentRequest(),
         RequestGeometry: true,
         RenderMode: this.renderMode.value,
         SamplesPerPixel: this.samplesPerPixel.value,
@@ -1289,6 +1366,449 @@ class State {
         //On the 93.7 MB green-facade model that was ~98 MB of upload per run, for nothing. The
         //model reaches the simulation through /simulation/terrain and ClientTerrains instead.
     }};
+
+    private geoReferenceRequest() {
+        const g = this.geoReference.peek();
+        return g ? { Crs: g.crs, OriginE: g.originE, OriginN: g.originN, OriginH: g.originH, Rotation: g.rotation ?? 0 } : null;
+    }
+
+    private environmentRequest() {
+        const layers = this.layers.peek().filter(layer => !layer.isMissing);
+        return layers.length === 0 ? null : layers.map(layer => ({
+            Hash: layer.hash,
+            Kind: categoryKinds[layer.category] ?? "buildings",
+            Name: layer.name,
+            Simulate: layer.simulate.peek() && (this.categorySwitches[layer.category]?.simulate.peek() ?? true),
+            Extent: layer.extent ?? null,
+            Ground: layer.ground ?? null,
+            Excluded: layer.excludedIds(),
+            FacadeBuildings: layer.facadeIds(),
+        }));
+    }
+
+    //--- environment layers ---------------------------------------------------------------------
+
+    /**
+     * Uploads an environment dataset and adds it to the scene.
+     *
+     * One request: the server parses the file, keeps it under the hash of its bytes and answers
+     * with the layer to draw. Nothing is kept per connection, so it works before the socket is
+     * up and survives a reconnect.
+     */
+    uploadEnvironment = async (f: File, kind = "buildings") => {
+        if (this.environmentBusy.peek()) return;
+        const category = categoryOfKind(kind);
+        const extent = category === ObstacleCategory.Building ? undefined : this.buildingExtent();
+        if (category !== ObstacleCategory.Building && !extent) {
+            this.environmentStatus.value = 'Load the buildings first: trees and terrain are cut to their extent.';
+            return;
+        }
+        const ground = grounded(category) ? this.groundHashes() : undefined;
+        this.environmentBusy.value = true;
+        this.environmentStatus.value = `Reading ${f.name} ...`;
+        try {
+            const res = await fetch(
+                `${location.protocol}//${BackendURI}/simulation/environment?kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(f.name)}${this.layerQuery(extent, ground)}`,
+                { method: 'post', body: f, headers: { 'Content-Type': 'application/octet-stream' } });
+            if (!res.ok) {
+                //A 400 carries the reason in plain words: not XML, no buildings, and so on.
+                const reason = (await res.text()).trim();
+                this.environmentStatus.value = res.status === 404
+                    ? 'The running simulation server has no environment import: it is an older build. Rebuild and restart it, then drop the file again.'
+                    : reason.length > 0 ? reason : `The server refused the file (HTTP ${res.status}).`;
+                return;
+            }
+            const layer = this.addLayerFromBlob(new Uint8Array(await res.arrayBuffer()), undefined, { extent, ground });
+            this.environmentStatus.value = layer
+                ? `${layer.name}: ${layer.objects.length} objects, ${layer.triangleCount().toLocaleString()} triangles.`
+                : 'The server answered with something that is not a layer.';
+            if (layer) {
+                this.fetchReport(layer);
+                const sibling = category === ObstacleCategory.Road ? ObstacleCategory.Surface : category === ObstacleCategory.Surface ? ObstacleCategory.Road : undefined;
+                if (sibling !== undefined) await this.fetchLayer(layer.hash, sibling, extent, ground);
+                if (!grounded(category)) await this.refreshGrounded();
+            }
+        } catch (err) {
+            console.warn('Environment upload failed:', err);
+            this.environmentStatus.value = 'The upload failed. Is the simulation server running?';
+        } finally {
+            this.environmentBusy.value = false;
+        }
+    }
+
+    /**
+     * Decodes a layer blob and puts it in the scene, replacing a layer of the same dataset.
+     *
+     * The first georeferenced layer fixes the scene's origin and, with it, the site: the
+     * buildings are true to the compass, so from here on the scene's axes are too.
+     */
+    addLayerFromBlob = (bytes: Uint8Array, descriptor?: Partial<EnvironmentLayerDescriptor>,
+        placement?: { extent?: number[]; ground?: string[] }): EnvironmentLayer | undefined => {
+        let layer: EnvironmentLayer;
+        try {
+            layer = new EnvironmentLayer(new BinaryReader(bytes).readEnvironmentLayer(), bytes);
+        } catch (err) {
+            console.warn('Could not decode an environment layer:', err);
+            return undefined;
+        }
+
+        const previous = this.layers.peek().find(x => x.hash === layer.hash && x.category === layer.category);
+        layer.extent = placement?.extent ?? descriptor?.extent;
+        layer.ground = placement?.ground ?? descriptor?.ground;
+        layer.categoryVisible = this.categorySwitches[layer.category]?.visible.peek() ?? true;
+        batch(() => {
+            const first = this.geoReference.peek() === undefined;
+            if (first)
+                this.geoReference.value = { crs: layer.crs, originE: layer.anchorE, originN: layer.anchorN, originH: layer.anchorH };
+            layer.place(this.geoReference.peek());
+
+            //The same file again keeps what was set on it: dropping a tile twice must not
+            //silently bring back the buildings the user had switched off.
+            applyDescriptor(layer, descriptor ?? (previous ? describeLayer(previous) : {}));
+
+            this.layers.value = [...this.layers.peek().filter(x => x !== previous), layer];
+            this.obstacles.value = [
+                ...this.obstacles.peek().filter(o => o.layer === undefined || o.layer !== previous),
+                ...(layer.obstacle ? [layer.obstacle] : []),
+            ];
+            if (first && !descriptor) this.adoptSiteFromGeoReference();
+            this.needsRender.value = true;
+        });
+        return layer;
+    }
+
+    removeLayer = (layer: EnvironmentLayer) => {
+        if (layer.category === ObstacleCategory.Terrain || layer.category === ObstacleCategory.Building)
+            queueMicrotask(() => this.refreshGrounded());
+        batch(() => {
+            this.layers.value = this.layers.peek().filter(x => x !== layer);
+            this.obstacles.value = this.obstacles.peek().filter(o => o.layer !== layer);
+            //With the last layer goes the reason for an origin. The site stays where it was put.
+            if (this.layers.peek().length === 0) {
+                this.geoReference.value = undefined;
+                this.facadeAlignment.value = undefined;
+            }
+            this.needsRender.value = true;
+        });
+    }
+
+    buildingExtent(): number[] | undefined {
+        const buildings = this.layers.peek().filter(l => l.category === ObstacleCategory.Building && !l.isMissing);
+        if (buildings.length === 0) return undefined;
+        const margin = 50;
+        return [
+            Math.min(...buildings.map(l => l.envelope[0])) - margin,
+            Math.min(...buildings.map(l => l.envelope[1])) - margin,
+            Math.max(...buildings.map(l => l.envelope[3])) + margin,
+            Math.max(...buildings.map(l => l.envelope[4])) + margin,
+        ].map(v => Math.round(v * 100) / 100);
+    }
+
+    groundHashes(): string[] {
+        const loaded = this.layers.peek().filter(l => !l.isMissing);
+        return [
+            ...loaded.filter(l => l.category === ObstacleCategory.Terrain).map(l => l.hash),
+            ...loaded.filter(l => l.category === ObstacleCategory.Building).map(l => l.hash),
+        ];
+    }
+
+    layerQuery(extent?: number[], ground?: string[], check?: string[], category?: ObstacleCategory) {
+        const crs = this.geoReference.peek()?.crs ?? this.layers.peek().find(l => l.crs)?.crs ?? '';
+        let query = category === ObstacleCategory.Road || category === ObstacleCategory.Surface ? `&kind=${categoryKinds[category]}` : '';
+        if (extent) query += `&extent=${extent.join(',')}`;
+        if (ground && ground.length > 0) query += `&ground=${ground.join(',')}`;
+        if (check && check.length > 0) query += `&check=${check.join(',')}`;
+        if ((extent || ground) && crs) query += `&crs=${encodeURIComponent(crs)}`;
+        return query;
+    }
+
+    fetchReport = async (layer: EnvironmentLayer) => {
+        const check = layer.category === ObstacleCategory.Terrain
+            ? this.layers.peek().filter(l => l.category === ObstacleCategory.Building && !l.isMissing).map(l => l.hash)
+            : undefined;
+        try {
+            const res = await fetch(`${location.protocol}//${BackendURI}/simulation/environment/${layer.hash}/report?${this.layerQuery(layer.extent, layer.ground, check, layer.category).slice(1)}`);
+            if (res.ok) layer.report.value = await res.json();
+        } catch (err) {
+            console.warn(`No report for ${layer.name}:`, err);
+        }
+    }
+
+    fetchLayer = async (hash: string, category: ObstacleCategory, extent?: number[], ground?: string[], descriptor?: Partial<EnvironmentLayerDescriptor>) => {
+        try {
+            const res = await fetch(`${location.protocol}//${BackendURI}/simulation/environment/${hash}?${this.layerQuery(extent, ground, undefined, category).slice(1)}`);
+            if (!res.ok) return undefined;
+            const layer = this.addLayerFromBlob(new Uint8Array(await res.arrayBuffer()), descriptor, { extent, ground });
+            if (layer) this.fetchReport(layer);
+            return layer;
+        } catch (err) {
+            console.warn(`Could not fetch ${categoryKinds[category]} ${hash}:`, err);
+            return undefined;
+        }
+    }
+
+    refreshGrounded = async () => {
+        const ground = this.groundHashes();
+        for (const layer of this.layers.peek()) {
+            if (!grounded(layer.category) || layer.isMissing) continue;
+            if ((layer.ground ?? []).join(',') === ground.join(',')) continue;
+            try {
+                const res = await fetch(`${location.protocol}//${BackendURI}/simulation/environment/${layer.hash}?${this.layerQuery(layer.extent, ground, undefined, layer.category).slice(1)}`);
+                if (!res.ok) continue;
+                const next = this.addLayerFromBlob(new Uint8Array(await res.arrayBuffer()), describeLayer(layer), { extent: layer.extent, ground });
+                if (next) this.fetchReport(next);
+            } catch (err) {
+                console.warn(`Could not set ${layer.name} on the new ground:`, err);
+            }
+        }
+    }
+
+    setCategoryVisible = (category: ObstacleCategory, visible: boolean) => {
+        batch(() => {
+            this.categorySwitches[category].visible.value = visible;
+            for (const layer of this.layers.peek())
+                if (layer.category === category) { layer.categoryVisible = visible; layer.sync(); }
+            this.needsRender.value = true;
+        });
+    }
+
+    /** Moves the scene origin and redraws every layer at its new offset. */
+    setGeoReference = (next: GeoReference) => {
+        batch(() => {
+            this.geoReference.value = next;
+            for (const layer of this.layers.peek()) layer.place(next);
+            this.needsRender.value = true;
+        });
+    }
+
+    /**
+     * Puts the scene origin at an object: the middle of its footprint, at its lowest point.
+     *
+     * The field and a loaded facade model stand at the origin, so this is "the facade is at this
+     * building" until the facade can be aligned to it properly.
+     */
+    setOriginToObject = (layer: EnvironmentLayer, item: EnvironmentObject) => {
+        const o = layer.obstacle;
+        if (!o?.meshData || !o.groups) return;
+        const box = groupBounds(o.meshData, o.groups, item.index);
+        //Mesh space is anchor-relative scene axes: +X east, +Y up, -Z north.
+        this.setGeoReference({
+            crs: layer.crs,
+            originE: round2(layer.anchorE + (box.min.x + box.max.x) * 0.5),
+            originN: round2(layer.anchorN - (box.min.z + box.max.z) * 0.5),
+            originH: round2(layer.anchorH + box.min.y),
+            rotation: this.geoReference.peek()?.rotation ?? 0,
+        });
+    }
+
+    /**
+     * WGS84 position of the scene origin, or undefined when no layer knows where it is.
+     *
+     * The server converts each layer's ANCHOR exactly. The origin is at most a few hundred
+     * metres from it, so the remainder is taken on the local tangent plane - good to well under
+     * a metre at that distance, and the sun does not notice a kilometre.
+     */
+    originLatLon(): { latitude: number; longitude: number } | undefined {
+        const origin = this.geoReference.peek();
+        const layer = this.layers.peek().find(x => Number.isFinite(x.latitude) && Number.isFinite(x.longitude));
+        if (!origin || !layer) return undefined;
+        const metresPerDegree = 111_320;
+        return {
+            latitude: layer.latitude + (origin.originN - layer.anchorN) / metresPerDegree,
+            longitude: layer.longitude + (origin.originE - layer.anchorE) / (metresPerDegree * Math.cos(layer.latitude * Math.PI / 180)),
+        };
+    }
+
+    /**
+     * Takes the site from the georeference: where the origin is, how high, and which way is north.
+     *
+     * A georeferenced dataset is true to the compass - east is +X and north is -Z - which is the
+     * `Backward` terrain orientation with no base rotation. Returns false, and changes nothing,
+     * when the coordinate system is not one the server can place on the globe.
+     */
+    adoptSiteFromGeoReference = (): boolean => {
+        const position = this.originLatLon();
+        const origin = this.geoReference.peek();
+        if (!position || !origin) return false;
+        batch(() => {
+            this.latitude.value = +position.latitude.toFixed(6);
+            this.longitude.value = +position.longitude.toFixed(6);
+            this.altitude.value = +(origin.originH + this.verticalDatumOffset.peek()).toFixed(2);
+            this.azimuthBase.value = +(((origin.rotation ?? 0) % 360 + 360) % 360).toFixed(3);
+            this.azimuthOffset.value = AZIMUTH_BACKWARD;
+            //The zone belongs to the old coordinates until the server derives the new one.
+            this.siteTimeZone.value = undefined;
+        });
+        return true;
+    }
+
+    /**
+     * Points the camera at a box, keeping the direction it is looking from.
+     *
+     * Needed because an imported layer is nowhere near the field the camera starts on: a city
+     * tile is hundreds of metres across and the default view shows ten.
+     */
+    frameBounds = (min: { x: number; y: number; z: number }, max: { x: number; y: number; z: number }) => {
+        const renderer = activeRenderer.current;
+        if (!renderer) return;
+        const pose = renderer.getCameraPose();
+        const target = { x: (min.x + max.x) * 0.5, y: (min.y + max.y) * 0.5, z: (min.z + max.z) * 0.5 };
+        const radius = Math.max(0.5, 0.5 * Math.hypot(max.x - min.x, max.y - min.y, max.z - min.z));
+        let dx = pose.position.x - pose.target.x, dy = pose.position.y - pose.target.y, dz = pose.position.z - pose.target.z;
+        let length = Math.hypot(dx, dy, dz);
+        //Looking straight down or from nowhere: fall back to a three-quarter view from the south.
+        if (!(length > 1e-6) || Math.abs(dy) / length > 0.98) { dx = 0.35; dy = 0.55; dz = 0.75; length = Math.hypot(dx, dy, dz); }
+        const distance = radius / Math.tan(pose.fovY * Math.PI / 360) * 1.15;
+        renderer.setCameraPose({
+            ...pose, target,
+            position: { x: target.x + dx / length * distance, y: target.y + dy / length * distance, z: target.z + dz / length * distance },
+            far: Math.max(pose.far, this.cameraFar.peek(), distance * 2.5),
+        });
+    }
+
+    frameLayer = (layer: EnvironmentLayer) => {
+        const o = layer.obstacle;
+        if (!o) return;
+        //Envelope is easting, northing, height; the scene is +X east, +Y up, -Z north.
+        this.frameMeshBox(o,
+            { x: layer.envelope[0] - layer.anchorE, y: layer.envelope[2] - layer.anchorH, z: -(layer.envelope[4] - layer.anchorN) },
+            { x: layer.envelope[3] - layer.anchorE, y: layer.envelope[5] - layer.anchorH, z: -(layer.envelope[1] - layer.anchorN) });
+    }
+
+    frameObject = (layer: EnvironmentLayer, item: EnvironmentObject) => {
+        const o = layer.obstacle;
+        if (!o?.meshData || !o.groups) return;
+        const box = groupBounds(o.meshData, o.groups, item.index);
+        this.frameMeshBox(o, box.min, box.max);
+    }
+
+    private frameMeshBox(o: Obstacle, min: { x: number; y: number; z: number }, max: { x: number; y: number; z: number }) {
+        const turn = o.rotationY.peek(), ox = o.px.peek(), oy = o.py.peek(), oz = o.pz.peek();
+        let minX = Infinity, minZ = Infinity, maxX = -Infinity, maxZ = -Infinity;
+        for (const x of [min.x, max.x])
+            for (const z of [min.z, max.z]) {
+                const p = rotateY(x, z, turn);
+                minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+                minZ = Math.min(minZ, p.z); maxZ = Math.max(maxZ, p.z);
+            }
+        this.frameBounds({ x: ox + minX, y: oy + min.y, z: oz + minZ }, { x: ox + maxX, y: oy + max.y, z: oz + maxZ });
+    }
+
+    loadSiteReference = async (f: File) => {
+        try {
+            const reference = readSiteReference(JSON.parse(await f.text()));
+            if (!reference) {
+                this.facadeAlignStatus.value = `${f.name} has no georeference block with latitude and longitude.`;
+                return;
+            }
+            this.facadeReference.value = reference;
+            this.facadeAlignStatus.value = `Reference from ${f.name}${reference.label ? ` (${reference.label})` : ''}.`;
+        } catch (err) {
+            this.facadeAlignStatus.value = `${f.name} is not a JSON site reference.`;
+        }
+    }
+
+    alignFacade = async () => {
+        const facade = this.obstacles.peek().find(o => o.category === ObstacleCategory.Facade && o.meshData);
+        const layers = this.layers.peek().filter(layer => !layer.isMissing);
+        if (!facade?.meshData) { this.facadeAlignStatus.value = 'Load the facade model on the Terrain tab first.'; return; }
+        if (layers.length === 0) { this.facadeAlignStatus.value = 'Load the buildings first.'; return; }
+        const shape = facadeShape(facade.meshData.positions, facade.meshData.indices);
+        if (!shape) { this.facadeAlignStatus.value = 'The facade model has no surface facing +Z.'; return; }
+        const reference = this.facadeReference.peek();
+        const body = {
+            Hashes: layers.filter(layer => layer.category === ObstacleCategory.Building).map(layer => layer.hash),
+            Facade: { MinX: shape.minX, MaxX: shape.maxX, PlaneZ: shape.planeZ },
+            Latitude: reference.latitude ?? null,
+            Longitude: reference.longitude ?? null,
+            Facing: reference.facing ?? null,
+            Buildings: layers.map(layer => ({ Hash: layer.hash, Ids: layer.facadeIds() })).filter(b => b.Ids.length > 0),
+        };
+        this.facadeAlignBusy.value = true;
+        this.facadeAlignStatus.value = 'Aligning ...';
+        try {
+            const res = await fetch(`${location.protocol}//${BackendURI}/simulation/environment/align`,
+                { method: 'post', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } });
+            if (!res.ok) {
+                const reason = (await res.text()).trim();
+                this.facadeAlignStatus.value = res.status === 404 && reason.length === 0
+                    ? 'The running simulation server has no facade alignment: it is an older build. Rebuild and restart it.'
+                    : reason.length > 0 ? reason : `The server refused the alignment (HTTP ${res.status}).`;
+                return;
+            }
+            const result = FacadeAlignment.from(await res.json());
+            batch(() => {
+                this.setGeoReference(result.geoReference);
+                const layer = layers.find(x => x.hash === result.layerHash);
+                const item = layer?.objects.find(o => o.info.id === result.buildingId);
+                if (layer && item && !item.facade.peek()) layer.setFacade(item, true);
+                this.adoptSiteFromGeoReference();
+                this.facadeAlignment.value = result;
+                this.facadeAlignStatus.value = '';
+            });
+        } catch (err) {
+            console.warn('Facade alignment failed:', err);
+            this.facadeAlignStatus.value = 'The alignment request failed. Is the simulation server running?';
+        } finally {
+            this.facadeAlignBusy.value = false;
+        }
+    }
+
+    frameField = () => {
+        this.frameBounds({ x: 0, y: 0, z: 0 }, { x: this.fieldSizeX.peek(), y: 2, z: this.fieldSizeZ.peek() });
+    }
+
+    /**
+     * Rebuilds the environment a stored request or a saved session names.
+     *
+     * Each layer is fetched by the hash of its dataset. One the server no longer holds is kept
+     * as a placeholder rather than dropped: the user should see that the run had surroundings,
+     * and what to load to get them back.
+     */
+    restoreEnvironment = async (geo: any, layers: any, blobs?: Map<string, Uint8Array>) => {
+        const previous = this.layers.peek();
+        batch(() => {
+            this.layers.value = [];
+            this.obstacles.value = this.obstacles.peek().filter(o => !o.layer);
+            //A stored request spells it OriginE, a saved session originE.
+            this.facadeAlignment.value = undefined;
+            const e = geo?.OriginE ?? geo?.originE, n = geo?.OriginN ?? geo?.originN;
+            this.geoReference.value = Number.isFinite(e) && Number.isFinite(n)
+                ? { crs: geo.Crs ?? geo.crs ?? '', originE: e, originN: n, originH: geo.OriginH ?? geo.originH ?? 0, rotation: geo.Rotation ?? geo.rotation ?? 0 }
+                : undefined;
+        });
+        if (!Array.isArray(layers) || layers.length === 0) return;
+
+        for (const item of layers) {
+            const hash: string = item.Hash ?? item.hash ?? '';
+            const descriptor: Partial<EnvironmentLayerDescriptor> = {
+                visible: item.visible ?? true,
+                simulate: item.Simulate ?? item.simulate ?? true,
+                hidden: item.hidden ?? [],
+                excluded: item.Excluded ?? item.excluded ?? [],
+                facade: item.FacadeBuildings ?? item.facade ?? [],
+                extent: item.Extent ?? item.extent ?? undefined,
+                ground: item.Ground ?? item.ground ?? undefined,
+            };
+            const same = (a?: (string | number)[], b?: (string | number)[]) => (a ?? []).join(',') === (b ?? []).join(',');
+            const category = categoryOfKind(item.Kind ?? item.kind);
+            let bytes = blobs?.get(`${hash}:${categoryKinds[category]}`) ?? blobs?.get(hash)
+                ?? previous.find(x => x.hash === hash && x.category === category && same(x.extent, descriptor.extent) && same(x.ground, descriptor.ground))?.blob;
+            if (!bytes && hash) {
+                try {
+                    const res = await fetch(`${location.protocol}//${BackendURI}/simulation/environment/${hash}?${this.layerQuery(descriptor.extent, descriptor.ground, undefined, category).slice(1)}`);
+                    if (res.ok) bytes = new Uint8Array(await res.arrayBuffer());
+                } catch (err) {
+                    console.warn(`Could not fetch environment layer ${hash}:`, err);
+                }
+            }
+            const layer = bytes ? this.addLayerFromBlob(bytes, descriptor) : undefined;
+            if (layer) this.fetchReport(layer);
+            else
+                this.layers.value = [...this.layers.peek(),
+                    EnvironmentLayer.missing(hash, item.Name ?? item.name ?? 'environment', category)];
+        }
+    }
 
     run = async() => {
         if (this.computing.peek())
@@ -1636,7 +2156,18 @@ class State {
             seedsOptimalDistance: this.seedsOptimalDistance.peek(),
             seeds: this.seeds.value.map(s => s.save()),
 
-            obstacles: this.obstacles.value.map(o => o.save()),
+            //Environment layers are saved below, as their blob: saving their mesh here would
+            //write a city tile out as a JSON array of numbers and lose what each object is.
+            obstacles: this.obstacles.value.filter(o => !o.layer).map(o => o.save()),
+            environment: {
+                geoReference: this.geoReference.peek(),
+                categories: Object.fromEntries(Object.entries(this.categorySwitches)
+                    .map(([category, s]) => [category, { visible: s.visible.peek(), simulate: s.simulate.peek() }])),
+                layers: this.layers.peek().map(layer => ({
+                    ...describeLayer(layer),
+                    blob: layer.blob ? arrayBufferToBase64(layer.blob) : undefined,
+                })),
+            },
 
             visualMapping: this.visualMapping.peek(),
             debugDisplayOrientations: this.debugBoxes.peek(),
@@ -1839,8 +2370,12 @@ class State {
                         const obstacle = new Obstacle(o.type, o.px, o.py, o.pz, o.ax, o.ay, o.l, o.h, o.t, new Float32Array(o.vt), o.fc);
                         //Sessions saved before the group table existed simply have no mapping.
                         obstacle.groups = o.gr;
+                        //A mesh in a session can only be the facade: layers are saved apart.
+                        if (o.type === 'mesh') obstacle.category = ObstacleCategory.Facade;
                         return obstacle;
                     });
+                    self.layers.value = [];
+                    self.geoReference.value = undefined;
 
                     self.visualMapping.value = data.visualMapping;
                     self.debugBoxes.value = data.debugDisplayOrientations;
@@ -1884,6 +2419,19 @@ class State {
                 });
 
                 self.play(PlayState.SeekBackward);
+
+                //After the rest, and outside the batch: a layer whose blob the file does not
+                //carry is fetched from the server by its hash.
+                for (const [category, s] of Object.entries(data.environment?.categories ?? {}) as [string, any][]) {
+                    const target = self.categorySwitches[Number(category) as ObstacleCategory];
+                    if (!target) continue;
+                    target.visible.value = s?.visible ?? true;
+                    target.simulate.value = s?.simulate ?? target.simulate.peek();
+                }
+                const blobs = new Map<string, Uint8Array>();
+                for (const layer of data.environment?.layers ?? [])
+                    if (layer.hash && layer.blob) blobs.set(`${layer.hash}:${layer.kind ?? 'buildings'}`, base64ToArrayBuffer(layer.blob));
+                await self.restoreEnvironment(data.environment?.geoReference, data.environment?.layers, blobs);
 
                 input.remove();
             } catch (error) {
@@ -2236,7 +2784,7 @@ class State {
                 const reader = new BinaryReader(new Uint8Array(await res.arrayBuffer()));
                 const result = reader.readTerrain();
                 this.terrainList = result.terrains;
-                this.obstacles.value = [...this.obstacles.peek().filter(x => x.type.value !== 'mesh'), ...result.obstacles];
+                this.obstacles.value = [...this.obstacles.peek().filter(x => x.category !== ObstacleCategory.Facade), ...result.obstacles];
                 this.bumpTerrain();
                 return;
             } catch (err) {
@@ -2257,7 +2805,7 @@ class State {
 
         //Otherwise clear, rather than draw this run's plants inside somebody else's trays.
         this.terrainList = [];
-        this.obstacles.value = this.obstacles.peek().filter(x => x.type.value !== 'mesh');
+        this.obstacles.value = this.obstacles.peek().filter(x => x.category !== ObstacleCategory.Facade);
         this.bumpTerrain();
     }
 
@@ -2292,7 +2840,8 @@ class State {
         //array and writes the signal for EACH removal, so clearing a 4,134-plant stand that way is
         //four thousand array copies and four thousand re-renders before the first new seed exists -
         //on precisely the runs this panel is for. The assignments below replace both lists anyway.
-        const meshObstacles = this.obstacles.peek().filter(x => x.type.peek() === 'mesh');
+        //The facade only: environment layers are rebuilt below from what the request names.
+        const meshObstacles = this.obstacles.peek().filter(x => x.category === ObstacleCategory.Facade);
 
         batch(() => {
             this.hoursPerTick.value = response.HoursPerTick ?? 1;
@@ -2374,6 +2923,7 @@ class State {
         //the offset, while still looking entirely plausible - and previews a clear sky over steps
         //the simulation ran under cloud.
         await this.restoreStoredSite(runId);
+        await this.restoreEnvironment(response.GeoReference, response.Environment);
         this.needsRender.value = true;
     }
 
@@ -2607,6 +3157,12 @@ export function skyCoverageAt(series: Float32Array | undefined, timestep: number
 export default st;
 //A run this tab started may still be computing, or may have finished while the page was away.
 void recoverRun();
+
+if (typeof window !== 'undefined')
+    window.addEventListener('keydown', e => {
+        if (e.key === 'Escape')
+            for (const layer of st.layers.peek()) layer.setSelected(-1);
+    });
 //now that the singleton is exported push in the default seed
 st.seeds.value = [ new Seed(st.species.peek()[0].name.peek(), st.fieldSizeX.peek() * 0.5, -0.01, st.fieldSizeZ.peek() * 0.5, 0, false) ];
 speciesReady = fetch(`${location.protocol}//${BackendURI}/Simulation/species`, { headers: { Accept: 'application/json', 'Content-Type': 'application/json' }}).then(response => response.json()).then((list: Species[]) => {

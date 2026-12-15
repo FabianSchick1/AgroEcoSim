@@ -5,6 +5,9 @@ import { MeshData, computeVertexNormals } from "../render/core/Geometry";
 import { makeSelectionPalette } from "../render/core/SelectionPalette";
 import { Geom } from "../render/core/GeometryIds";
 import { Mat4, identity, scaleInPlace, setPosition } from "../render/core/Mat4";
+import type { RGB } from "../render/core/Color";
+import { ObstacleCategory } from "./ObstacleCategory";
+import type { EnvironmentLayer } from "./EnvironmentLayer";
 
 const obstaclePalette = makeSelectionPalette("#999");
 
@@ -48,6 +51,30 @@ export class Obstacle extends BaseRequestObject
     /** Named objects merged into this mesh, when it came from an import. */
     groups: ObstacleGroup[] | undefined;
     readonly uid = nextObstacleUid++;
+
+    /**
+     * What this obstacle is. A hand-placed wall or umbrella is Generic, the mesh an imported
+     * field model leaves behind is the Facade, and the mesh of an environment layer carries its
+     * layer's category. It decides which meshes a new field model replaces: only the Facade.
+     */
+    category = ObstacleCategory.Generic;
+    /** The environment layer this mesh draws, if it is one. */
+    layer: EnvironmentLayer | undefined;
+    rotationY = signal(0);
+    vertexAlbedo = false;
+    /** Whether it is drawn at all, apart from the global "show obstacles" switch. */
+    visible = signal(true);
+    /**
+     * Bumped when anything about how the groups are DRAWN changed - which are hidden, which are
+     * highlighted. The renderers read the plain fields below and are told to look again by this.
+     */
+    display = signal(0);
+    /** One byte per group, non-zero for a group that is not drawn. Edited in place. */
+    groupHidden: Uint8Array | undefined;
+    /** Changes with every in-place edit of `groupHidden`; its identity alone cannot say so. */
+    groupHiddenRevision = 0;
+    /** Groups drawn again in another colour on top of the mesh: hover, selection, the facade. */
+    groupHighlights: { group: number; color: RGB }[] = [];
 
     constructor(type: ObstacleType, x: number, y: number, z: number, ax: number, ay: number, l: number, h: number, t: number, verts: Float32Array, faces: number[]) {
         super(x, y, z, obstaclePalette);
@@ -119,8 +146,14 @@ export class Obstacle extends BaseRequestObject
             case "umbrella":
                 scaleInPlace(out, lr * 0.5, h, lr * 0.5);
                 return setPosition(out, this.px.value, this.py.value + h, this.pz.value);
-            default:
+            default: {
+                const turn = this.rotationY.value;
+                if (turn !== 0) {
+                    const c = Math.cos(turn), s = Math.sin(turn);
+                    out[0] = c; out[2] = -s; out[8] = s; out[10] = c;
+                }
                 return setPosition(out, this.px.value, this.py.value, this.pz.value);
+            }
         }
     }
 

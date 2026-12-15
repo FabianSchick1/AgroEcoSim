@@ -4,7 +4,7 @@ import appstate, { RUNS_PAGE_LIMIT } from "../../appstate";
 import { BackendURI } from "../../config";
 import {
     IStoredRun, formatBytes, formatDate, formatDay, formatSimulatedSpan, formatWallTime,
-    obstacleLabel, reachedHours, runBytes, trayLabel,
+    buildingLabel, obstacleLabel, reachedHours, runBytes, trayLabel,
 } from "../../helpers/StoredRun";
 
 /**
@@ -114,7 +114,7 @@ function RunRow({ run }: { run: IStoredRun }) {
             <small>
                 {formatSimulatedSpan(short ? reached : asked)}
                 {short ? <span title={`Stopped early: asked for ${formatSimulatedSpan(asked)}.`}> of {formatSimulatedSpan(asked)}</span> : null}
-                &nbsp;· {run.plants} plants · {trayLabel(run)} trays · {obstacleLabel(run)} obstacles
+                &nbsp;· {run.plants} plants · {trayLabel(run)} trays · {obstacleLabel(run)} obstacles{buildingLabel(run)}
                 &nbsp;· {formatBytes(runBytes(run))}
             </small>
         </div>

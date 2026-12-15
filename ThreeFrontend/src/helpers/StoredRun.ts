@@ -44,6 +44,9 @@ export interface IStoredRun {
     hasCheckpoint: boolean;
     parentRunId: string | null;
     branchStep: number | null;
+    buildings?: number;
+    environmentLayers?: number;
+    hasEnvironment?: boolean;
 }
 
 /** Everything a run occupies. `bytesOnDisk` alone is the frames and reads low by the terrain. */
@@ -111,6 +114,11 @@ export function trayLabel(run: IStoredRun): string {
 }
 
 /** As `trayLabel`, for obstacles: an imported facade's count is unknown for older runs. */
+export function buildingLabel(run: IStoredRun): string {
+    if (!run.environmentLayers) return '';
+    return ` · ${run.buildings ?? 0} buildings${run.hasEnvironment ? '' : ' (dataset gone)'}`;
+}
+
 export function obstacleLabel(run: IStoredRun): string {
     return run.obstacles > 0 ? `${run.obstacles}` : run.fieldModelName ? '?' : '0';
 }
