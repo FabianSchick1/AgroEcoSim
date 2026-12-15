@@ -17,7 +17,7 @@ import { ContactEngine } from './hud/ContactEngine';
 import { Seeds } from './hud/Seeds';
 import RendererHost from '../render/RendererHost';
 import { ProgressBar } from './hud/ProgressBar';
-import { Obstacles } from './hud/Obstacles';
+import { Environment } from './hud/Environment';
 import { Renderer } from './hud/RenderMode';
 import { ExportImport } from './hud/ExportImport';
 import { VisualMapping } from './hud/VisualMapping';
@@ -51,7 +51,7 @@ const App = () => {
 				<li role="presentation"><a role="tab" onClick={e => appstate.activeTab.value = "tab-terrain"} aria-selected={appstate.activeTab.value.endsWith("tab-terrain")}>Terrain</a></li>
 				<li role="presentation"><a role="tab" onClick={e => appstate.activeTab.value = "tab-spec"} aria-selected={appstate.activeTab.value.endsWith("tab-spec")}>Species</a></li>
 				<li role="presentation"><a role="tab" onClick={e => appstate.activeTab.value = "tab-plants"} aria-selected={appstate.activeTab.value.endsWith("tab-plants")}>Plants</a></li>
-				<li role="presentation"><a role="tab" onClick={e => appstate.activeTab.value = "tab-obstacles"} aria-selected={appstate.activeTab.value.endsWith("tab-obstacles")}>Obstacles</a></li>
+				<li role="presentation"><a role="tab" onClick={e => appstate.activeTab.value = "tab-environment"} aria-selected={appstate.activeTab.value.endsWith("tab-environment")}>Environment</a></li>
 				<li role="presentation"><a role="tab" onClick={e => appstate.activeTab.value = "tab-analysis"} aria-selected={appstate.activeTab.value.endsWith("tab-analysis")}>Analysis</a></li>
 				<li role="presentation"><a role="tab" onClick={e => appstate.activeTab.value = "tab-export"} aria-selected={appstate.activeTab.value.endsWith("tab-export")}>Export</a></li>
 				<li role="presentation"><a role="tab" onClick={e => appstate.activeTab.value = "tab-runs"} aria-selected={appstate.activeTab.value.endsWith("tab-runs")}>Runs</a></li>
@@ -92,8 +92,8 @@ const App = () => {
 				<FieldItemRegex/>
 				<TerrainsList/>
 			</div>
-			<div role="tabpanel" id="tab-obstacles" aria-selected={appstate.activeTab.value.endsWith("tab-obstacles")}>
-				<Obstacles/>
+			<div role="tabpanel" id="tab-environment" aria-selected={appstate.activeTab.value.endsWith("tab-environment")}>
+				<Environment/>
 			</div>
 			<div role="tabpanel" id="tab-analysis" aria-selected={appstate.activeTab.value.endsWith("tab-analysis")}>
 				<Start inclStats={false}/>

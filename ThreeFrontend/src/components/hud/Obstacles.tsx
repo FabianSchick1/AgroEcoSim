@@ -52,7 +52,10 @@ export class Obstacles extends Component
     render() {
         return <div>
             <button name="obstacles" onClick={() => appstate.pushRndObstacle()}>Add new obstacle</button>
-            <ul> {appstate.obstacles.value.map((x, i) => <li>{this.wrapItem(x, i)}</li>)} </ul>
+            {/* Walls and umbrellas only. Imported meshes - the facade, the surrounding buildings -
+                have their own sections on the Environment tab; the index stays the obstacle's
+                position in the whole list, which is what removeObstacleAt takes. */}
+            <ul> {appstate.obstacles.value.map((x, i) => x.type.value === 'mesh' ? null : <li>{this.wrapItem(x, i)}</li>)} </ul>
         </div>;
     }
 }

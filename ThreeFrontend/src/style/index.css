@@ -40,6 +40,15 @@ body {
 	top: 0;
 }
 
+#hud {
+	max-width: min(36rem, calc(100vw - 40px));
+	padding: 6px 12px 10px 12px;
+	border-radius: 6px;
+	background: color-mix(in srgb, var(--bgcolor) 94%, transparent);
+	box-shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
+	backdrop-filter: blur(4px);
+}
+
 #hud label {
 	margin: 0.4em;
 }
@@ -183,3 +192,177 @@ ul.scrollable-listing {
 	word-break: break-all;
 }
 
+
+/* The Environment tab.
+   A layer is a card, like a stored run, and its objects are a dense list inside it: eighty
+   buildings have to fit beside a viewport, so a row is one line and the switches sit at its end. */
+.environment h4 {
+	margin: 10px 0 4px 0;
+}
+
+.envLayer label,
+.envSwitches label {
+	margin-right: 6px;
+	white-space: nowrap;
+}
+
+.envFacts {
+	opacity: 0.75;
+	font-size: 90%;
+	margin: 2px 0;
+}
+
+.envWarning {
+	color: #ffaa33;
+	font-size: 90%;
+	margin: 3px 0;
+}
+
+.envSelected {
+	border-left: 3px solid #f2b54a;
+	padding-left: 6px;
+	margin: 4px 0;
+	font-size: 90%;
+}
+
+#hud ul.scrollable-listing.envObjects {
+	max-height: 30vh;
+}
+
+#hud ul.scrollable-listing.envObjects > li {
+	margin: 0;
+	padding: 1px 3px;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 6px;
+	cursor: pointer;
+	border-left: 3px solid transparent;
+}
+
+.envObject.hovered {
+	background: rgba(128, 128, 128, 0.18);
+}
+
+.envObject.selected {
+	border-left-color: #f2b54a !important;
+	background: rgba(242, 181, 74, 0.12);
+}
+
+.envObjectName {
+	min-width: 5em;
+	font-variant-numeric: tabular-nums;
+}
+
+.envObjectFacts {
+	opacity: 0.75;
+	flex: 1 1 auto;
+}
+
+.envSwitches {
+	font-size: 85%;
+}
+
+.environment {
+	max-height: calc(100vh - 90px);
+	overflow-y: auto;
+	padding-right: 8px;
+}
+
+.envSection {
+	margin: 6px 0;
+	border-top: 1px solid rgba(128, 128, 128, 0.35);
+	padding-top: 4px;
+}
+
+.envSection > summary {
+	cursor: pointer;
+	margin-bottom: 4px;
+}
+
+.envSummary {
+	opacity: 0.7;
+	font-size: 90%;
+	font-weight: normal;
+}
+
+.envRow {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	flex-wrap: wrap;
+}
+
+.envGrow {
+	flex: 1 1 6em;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+#hud .envRow input.envGrow {
+	width: auto;
+}
+
+.envGrid {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(10em, 1fr));
+	gap: 2px 6px;
+	margin: 2px 0;
+}
+
+#hud .envField {
+	display: flex;
+	align-items: center;
+	white-space: nowrap;
+}
+
+#hud .envField input {
+	width: 6.5em;
+}
+
+#hud .envField label {
+	margin: 0 0 0 4px;
+	font-size: 90%;
+}
+
+#hud label.envFile {
+	margin: 2px 0;
+	padding: 1px 6px;
+	border: 1px solid rgba(128, 128, 128, 0.6);
+	border-radius: 3px;
+	cursor: pointer;
+	font-size: 90%;
+}
+
+.envFile input {
+	display: none;
+}
+
+.envLayer details > summary {
+	cursor: pointer;
+}
+
+#hud .environment input[type="checkbox"] {
+	width: auto;
+	margin: 0 3px 0 0;
+	vertical-align: middle;
+}
+
+#hud .environment label {
+	margin: 0 4px;
+}
+
+#hud .environment button {
+	margin: 1px 2px 1px 0;
+}
+
+#hud ul.scrollable-listing.envObjects > li {
+	flex-wrap: nowrap;
+}
+
+.envSectionSwitches {
+	float: right;
+	font-size: 90%;
+}
