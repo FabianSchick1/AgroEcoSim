@@ -142,6 +142,19 @@ public record SimulationRequest
     public ObstacleRequest[]? Obstacles { get; init; }
 
     ///<summary>
+    ///Where the scene sits in the coordinate system of its imported environment (default: null,
+    ///a scene with no georeferenced data).
+    ///</summary>
+    public GeoReferenceRequest? GeoReference { get; init; }
+
+    ///<summary>
+    ///Imported environment datasets - surrounding buildings so far - by the hash of their
+    ///uploaded source (default: null). Each becomes obstacles of its own category, appended
+    ///after <see cref="Obstacles"/>.
+    ///</summary>
+    public EnvironmentLayerRequest[]? Environment { get; init; }
+
+    ///<summary>
     ///If true, returns also the geometry for frontend visualization (default: false)
     ///</summary>
     public bool? RequestGeometry { get; init; }
