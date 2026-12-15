@@ -11,6 +11,7 @@ import { Index } from '../../helpers/Scene';
 import { Ray } from './Ray';
 import { SelectionState } from '../../helpers/Selection';
 import { EncodePlantName } from '../../helpers/Plant';
+import { pickGroup, rotateY } from './GroupPicker';
 
 export enum Clicks { None, Down, Up, Double }
 
@@ -85,6 +86,7 @@ export function applyPick(ref: DataRef | undefined, clicks: Clicks, ray: Ray) {
     batch(() => {
         let seedPick: any;
         let obstaclePick: any;
+        let layerPick: any;
         let plantPick = '';
         let terrainPick: any;
 
@@ -94,8 +96,16 @@ export function applyPick(ref: DataRef | undefined, clicks: Clicks, ray: Ray) {
                 pickingLogic(clicks, seedPick, ray);
                 break;
             case 'obstacle':
-                obstaclePick = ref.obstacle;
-                pickingLogic(clicks, obstaclePick, ray);
+                //The mesh of an environment layer is one object to the renderer and eighty
+                //to the user. It is never selected as a whole; the ray says which of its
+                //objects was meant.
+                if (ref.obstacle.layer) {
+                    layerPick = ref.obstacle.layer;
+                    pickLayerObject(ref.obstacle, clicks, ray);
+                } else {
+                    obstaclePick = ref.obstacle;
+                    pickingLogic(clicks, obstaclePick, ray);
+                }
                 break;
             case 'plant':
                 //Plants are not selectable objects; only a plain hover reports one.
@@ -108,10 +118,14 @@ export function applyPick(ref: DataRef | undefined, clicks: Clicks, ray: Ray) {
         }
 
         appstate.clearSeedHovers(seedPick);
+        for (const layer of appstate.layers.peek())
+            if (layer !== layerPick) layer.setHovered(-1);
         appstate.clearObstacleHovers(obstaclePick);
         appstate.clearTerrainHovers(terrainPick);
 
         if (clicks === Clicks.Double) {
+            for (const layer of appstate.layers.peek())
+                if (layer !== layerPick) layer.setSelected(-1);
             appstate.clearSeedSelects(seedPick);
             appstate.clearObstacleSelects(obstaclePick);
             appstate.clearTerrainSelects(terrainPick);
@@ -125,4 +139,31 @@ export function applyPick(ref: DataRef | undefined, clicks: Clicks, ray: Ray) {
         appstate.seedPick.value = !plantPick && seedPick ? appstate.seeds.peek().indexOf(seedPick) : -1;
         appstate.terrainPick.value = terrainPick ? appstate.terrainList.indexOf(terrainPick) : -1;
     });
+}
+
+/**
+ * Resolves a pick on a layer's merged mesh to one of its objects.
+ *
+ * Hover follows the cursor; a press selects. There is no grab: an imported object is where its
+ * dataset says it is.
+ */
+function pickLayerObject(obstacle: any, clicks: Clicks, ray: Ray) {
+    const layer = obstacle.layer;
+    if (!obstacle.meshData || !obstacle.groups) return;
+    //The layer's model matrix is a translation, so the ray goes into mesh space by subtracting it.
+    const turn = -obstacle.rotationY.peek();
+    const o = rotateY(ray.o.x - obstacle.px.peek(), ray.o.z - obstacle.pz.peek(), turn);
+    const d = rotateY(ray.d.x, ray.d.z, turn);
+    const local: Ray = {
+        o: { x: o.x, y: ray.o.y - obstacle.py.peek(), z: o.z },
+        d: { x: d.x, y: ray.d.y, z: d.z },
+    };
+    const hit = pickGroup(obstacle.meshData, obstacle.groups, local, obstacle.groupHidden);
+    const index = hit ? hit.group : -1;
+    if (clicks === Clicks.Down) {
+        if (index >= 0) layer.setSelected(layer.selected.peek() === index ? -1 : index);
+    } else if (clicks === Clicks.Double) {
+        layer.setSelected(index);
+    } else if (clicks === Clicks.None)
+        layer.setHovered(index);
 }

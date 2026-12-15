@@ -32,7 +32,7 @@ import { urlBackendOverride } from './supportsWebGPU';
  * than on selection is deliberate: it is predictable and never yanks the backend out from
  * under an in-progress drag.
  */
-const EDITING_TABS = ['tab-plants', 'tab-obstacles', 'tab-terrain'];
+const EDITING_TABS = ['tab-plants', 'tab-environment', 'tab-terrain'];
 
 type BackendKind = 'three' | 'webgpu';
 
@@ -74,7 +74,7 @@ export default function RendererHost() {
     //The most recent inputs each effect computed. Two jobs: it pins the signal reads ahead of
     //the guard (see the note on visibilityInputs), and it gives the mount path the current
     //state to catch up on without recomputing it from peeks.
-    const latest = useRef<{ visibility?: VisibilityInputs; voxels?: VoxelDebugRequest; sky?: SkyCube }>({});
+    const latest = useRef<{ visibility?: VisibilityInputs; voxels?: VoxelDebugRequest; sky?: SkyCube; cameraFar?: number }>({});
     const carriedPose = useRef<CameraPose | undefined>(undefined);
     //Read through .value so the component re-renders - and the mount effect re-runs - when
     //either changes.
@@ -165,6 +165,8 @@ export default function RendererHost() {
 
             //Carry the camera across a backend switch so the view does not jump.
             if (carriedPose.current) renderer.setCameraPose(carriedPose.current);
+            //And the depth range the scene needs, which a freshly mounted backend does not know.
+            applyCameraFar(renderer, latest.current.cameraFar ?? appstate.cameraFar.peek());
 
             //The signal effects below ran once before this point and did nothing, because
             //the renderer did not exist yet - but they DID subscribe to their signals, so
@@ -252,6 +254,13 @@ export default function RendererHost() {
     });
 
     useSignalEffect(() => {
+        //Assigned first, like the others: read inside the call, the minifier would move it
+        //behind the renderer guard and the effect would subscribe to nothing.
+        const far = latest.current.cameraFar = appstate.cameraFar.value;
+        applyCameraFar(rendererRef.current, far);
+    });
+
+    useSignalEffect(() => {
         //Reads every input the lighting depends on and passes the result in, for the same
         //reason the rebuilds do: a bare read would be optimised away in a production build.
         const lighting = resolveLighting(
@@ -299,11 +308,26 @@ export default function RendererHost() {
     //--- pointer input ----------------------------------------------------------------------
 
     const pick = (e: MouseEvent, clicks: Clicks) => rendererRef.current?.pick(e.clientX, e.clientY, clicks);
+    const hover = useRef<{ event?: MouseEvent; frame: number }>({ frame: 0 });
+    //A hover is a continuous signal: one pick per frame is all that can be shown, and none while
+    //a button is down and nothing is being dragged, because then the camera is the one moving.
+    const hoverPick = (e: MouseEvent) => {
+        if (e.buttons !== 0 && appstate.grabbed.peek().length === 0
+            && !appstate.obstacles.peek().some(o => o.state.peek() === 'grab')) return;
+        hover.current.event = e;
+        if (hover.current.frame !== 0) return;
+        hover.current.frame = requestAnimationFrame(() => {
+            hover.current.frame = 0;
+            const latest = hover.current.event;
+            hover.current.event = undefined;
+            if (latest) pick(latest, Clicks.None);
+        });
+    };
 
     return <div
         id="main3Dviewport"
         ref={divRef}
-        onMouseMove={e => pick(e as MouseEvent, Clicks.None)}
+        onMouseMove={e => hoverPick(e as MouseEvent)}
         onMouseDown={e => pick(e as MouseEvent, Clicks.Down)}
         onMouseUp={e => pick(e as MouseEvent, Clicks.Up)}
         onDblClick={e => pick(e as MouseEvent, Clicks.Double)}
@@ -470,11 +494,25 @@ function voxelDebugRequest(): VoxelDebugRequest {
     };
 }
 
+/**
+ * Gives the camera the far plane the scene needs.
+ *
+ * Only ever written when it differs, so a scene without an imported layer never touches the
+ * pose and keeps the depth range every recorded measurement was taken with.
+ */
+function applyCameraFar(renderer: IViewportRenderer | undefined, far: number) {
+    if (!renderer) return;
+    const pose = renderer.getCameraPose();
+    if (pose.far !== far) renderer.setCameraPose({ ...pose, far });
+}
+
 function obstacleInputs(): ObstacleFrameInputs {
     const obstacles = appstate.obstacles.value;
     const rev = revision(obstacles.flatMap(o => [
         o.state.value, o.type.value, o.height.value, o.thickness.value,
-        o.wallLength_UmbrellaRadius.value, o.px.value, o.py.value, o.pz.value,
+        o.wallLength_UmbrellaRadius.value, o.px.value, o.py.value, o.pz.value, o.rotationY.value,
+        //Whether a layer is drawn, and which of its objects are hidden or highlighted.
+        o.visible.value, o.display.value,
     ]));
     //Read here, in the host, so the effect that calls this re-runs when the mapping or the shown
     //day changes - the renderers only peek.

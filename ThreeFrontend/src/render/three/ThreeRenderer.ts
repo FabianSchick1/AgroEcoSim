@@ -31,6 +31,7 @@ import { getGeometry, registerGeometry } from '../core/GeometryStore';
 import { createMat4, Mat4, CAMERA_FAR, CAMERA_NEAR } from '../core/Mat4';
 import { paletteColor } from '../core/SelectionPalette';
 import { Ray } from '../core/Ray';
+import { pickGroup } from '../core/GroupPicker';
 import { backgroundColor } from '../../helpers/Selection';
 import { FrameLighting, shadowBounds } from '../core/Lighting';
 import type { SkyCube } from '../core/SkyTexture';
@@ -48,6 +49,10 @@ import '../core/StaticGeometry';   // side effect: fills the static geometry tab
 
 /** Per-mesh bookkeeping that has nowhere else to live. */
 type MeshUserData = { ref?: DataRef; flags: number };
+
+function skipRaycast() {
+    return undefined;
+}
 
 const terrainColor = paletteColor(terrainPalette, 'none');
 
@@ -187,7 +192,10 @@ export class ThreeRenderer implements IViewportRenderer {
         this.skyView.dispose();
         this.disposeGroup(this.objPlants);
         this.disposeGroup(this.objSeeds);
+        this.obstacleMeshes.forEach(mesh => this.disposeHighlights(mesh));
         this.disposeGroup(this.objObstacles);
+        this.highlightMaterials.forEach(m => m.dispose());
+        this.highlightMaterials.clear();
         this.disposeGroup(this.objTerrain);
         this.seedMeshes.clear();
         this.obstacleMeshes.clear();
@@ -560,6 +568,7 @@ export class ThreeRenderer implements IViewportRenderer {
                 const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
                 materials.forEach(m => m.dispose());
                 this.obstacleMeshes.delete(obstacle);
+                this.disposeHighlights(mesh);
             }
         }
 
@@ -573,9 +582,13 @@ export class ThreeRenderer implements IViewportRenderer {
                 this.obstacleMeshes.set(obstacle, mesh);
             }
 
-            const layout = mapped && obstacle.meshData && obstacle.groups
-                ? obstacleMappingGeometry(obstacle.meshData, obstacle.groups, inputs.mapping.values!)
+            //One layout serves both reasons a merged mesh is drawn in ranges: objects coloured
+            //by a measurement, and objects switched off one by one.
+            const layout = obstacle.meshData && obstacle.groups && (mapped || obstacle.groupHidden)
+                ? obstacleMappingGeometry(obstacle.meshData, obstacle.groups, inputs.mapping.values,
+                    obstacle.groupHidden, obstacle.groupHiddenRevision)
                 : undefined;
+            mesh.visible = obstacle.visible.value;
             if (obstacle.meshData)
                 obstacle.meshGeom = registerGeometry(`obstacle:${obstacle.uid}`, layout?.mesh ?? obstacle.meshData);
 
@@ -589,7 +602,7 @@ export class ThreeRenderer implements IViewportRenderer {
             //carried. Everything else keeps its palette colour. The result also says whether the
             //colours actually moved: this runs on every mouse move, and re-uploading a
             //million-vertex facade each time is what made orbiting flicker.
-            const paint = mapped
+            const paint = mapped && !obstacle.vertexAlbedo
                 ? writeObstacleColors(obstacle.meshData, obstacle.groups, inputs.mapping.values,
                     inputs.mapping.range[0], inputs.mapping.range[1])
                 : 'unpaintable';
@@ -619,8 +632,9 @@ export class ThreeRenderer implements IViewportRenderer {
                 if (layout && mesh.userData.mappingIndexVersion !== layout.version) {
                     geometry.clearGroups();
                     if (layout.contextCount) geometry.addGroup(0, layout.contextCount, 0);
-                    const count = layout.mesh.indices.length - layout.contextCount;
-                    if (count) geometry.addGroup(layout.contextCount, count, 1);
+                    //Hidden objects sit past the end of both groups and are not drawn.
+                    if (layout.measuredCount) geometry.addGroup(layout.contextCount, layout.measuredCount, 1);
+                    geometry.setDrawRange(0, Infinity);
                     if (geometry.index) geometry.index.needsUpdate = true;
                     mesh.userData.mappingIndexVersion = layout.version;
                 }
@@ -632,13 +646,112 @@ export class ThreeRenderer implements IViewportRenderer {
                 }
             } else {
                 mesh.userData.mappingIndexVersion = undefined;
-                const c = paletteColor(obstacle.palette, obstacle.state.value);
-                (mesh.material as THREE.MeshLambertMaterial).color.setRGB(c.r, c.g, c.b);
+                const c = obstacle.vertexAlbedo ? { r: 1, g: 1, b: 1 } : paletteColor(obstacle.palette, obstacle.state.value);
+                const material = mesh.material as THREE.MeshLambertMaterial;
+                material.color.setRGB(c.r, c.g, c.b);
+                if (material.vertexColors !== obstacle.vertexAlbedo) {
+                    material.vertexColors = obstacle.vertexAlbedo;
+                    material.needsUpdate = true;
+                }
+                if (layout) {
+                    //A single material ignores groups, so the visible prefix is a draw range.
+                    geometry.clearGroups();
+                    geometry.setDrawRange(0, layout.contextCount + layout.measuredCount);
+                    if (mesh.userData.hiddenIndexVersion !== layout.version) {
+                        if (geometry.index) geometry.index.needsUpdate = true;
+                        mesh.userData.hiddenIndexVersion = layout.version;
+                    }
+                }
             }
+
+            this.syncHighlights(obstacle, mesh, layout);
         }
 
         this.objObstacles.visible = inputs.visible;
         this.renderOnce();
+    }
+
+    /**
+     * Hovered, selected and facade objects of a layer, drawn once more over its mesh.
+     *
+     * Each is a child mesh with an index of its own over the layer's shared vertex buffers, so
+     * a hover allocates a few hundred indices and uploads no vertices. Rebuilt wholesale: there
+     * are at most a handful, and the list changes on every mouse move over a layer.
+     */
+    private syncHighlights(obstacle: Obstacle, mesh: THREE.Mesh, layout: { mesh: { indices: Uint32Array }; groupFirst: Int32Array; version?: number } | undefined) {
+        const groups = obstacle.groups;
+        const source = obstacle.meshData;
+        const highlights = groups && source ? obstacle.groupHighlights : [];
+        const key = `${layout?.version ?? -1}|${mesh.geometry.id}|${highlights.map(h => `${h.group}:${h.color.r},${h.color.g},${h.color.b}`).join(';')}`;
+        if (mesh.userData.highlightKey === key) return;
+        mesh.userData.highlightKey = key;
+
+        //Hover changes on every other mouse move. Rebuilding the children wholesale disposed
+        //their materials, which released the shader program and had three compile it again on
+        //the next frame - seconds of shader compilation per orbit. Slices are kept per layout,
+        //materials per colour, and children are only shown, hidden or re-pointed.
+        const indices = layout?.mesh.indices ?? source?.indices;
+        let slices = mesh.userData.highlightSlices as Map<number, THREE.BufferGeometry> | undefined;
+        if (!slices || mesh.userData.highlightIndices !== indices) {
+            slices?.forEach(g => g.dispose());
+            slices = new Map();
+            mesh.userData.highlightSlices = slices;
+            mesh.userData.highlightIndices = indices;
+        }
+        const position = mesh.geometry.getAttribute('position');
+        const children = mesh.children as THREE.Mesh[];
+        let used = 0;
+        for (const highlight of highlights) {
+            const group = groups![highlight.group];
+            const first = layout ? layout.groupFirst[highlight.group] : group?.indexFirst;
+            if (!group || group.indexCount === 0 || first === undefined || first < 0 || !indices) continue;
+            let geometry = slices.get(highlight.group);
+            if (!geometry || geometry.getAttribute('position') !== position) {
+                geometry?.dispose();
+                geometry = new THREE.BufferGeometry();
+                geometry.setAttribute('position', position);
+                geometry.setIndex(new THREE.BufferAttribute(indices.slice(first, first + group.indexCount), 1));
+                slices.set(highlight.group, geometry);
+            }
+            let marked = children[used];
+            if (!marked) {
+                marked = new THREE.Mesh(geometry, this.highlightMaterial(highlight.color));
+                //The parent's matrix places it; picking must resolve to the layer, not to this.
+                marked.userData = mesh.userData;
+                marked.frustumCulled = false;
+                marked.raycast = skipRaycast;
+                mesh.add(marked);
+            }
+            marked.geometry = geometry;
+            marked.material = this.highlightMaterial(highlight.color);
+            marked.visible = true;
+            ++used;
+        }
+        for (let i = used; i < children.length; ++i) children[i].visible = false;
+    }
+
+    private highlightMaterials = new Map<string, THREE.MeshLambertMaterial>();
+
+    private highlightMaterial(color: { r: number; g: number; b: number }) {
+        const key = `${color.r},${color.g},${color.b}`;
+        let material = this.highlightMaterials.get(key);
+        if (!material) {
+            material = new THREE.MeshLambertMaterial({
+                side: THREE.DoubleSide, flatShading: true,
+                //Ahead of the layer's own surface, which carries the obstacles' offset of -2.
+                polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
+            });
+            material.color.setRGB(color.r, color.g, color.b);
+            this.highlightMaterials.set(key, material);
+        }
+        return material;
+    }
+
+    private disposeHighlights(mesh: THREE.Mesh) {
+        (mesh.userData.highlightSlices as Map<number, THREE.BufferGeometry> | undefined)?.forEach(g => g.dispose());
+        mesh.userData.highlightSlices = undefined;
+        mesh.userData.highlightKey = undefined;
+        for (let i = mesh.children.length - 1; i >= 0; --i) mesh.remove(mesh.children[i]);
     }
 
     //--- picking -----------------------------------------------------------------------------
@@ -664,7 +777,17 @@ export class ThreeRenderer implements IViewportRenderer {
 
         const hits: THREE.Intersection[] = [];
         if (appstate.showSeeds.peek()) hits.push(...this.raycaster.intersectObjects(this.objSeeds.children, true));
-        if (appstate.showObstacles.peek()) hits.push(...this.raycaster.intersectObjects(this.objObstacles.children, true));
+        //three raycasts invisible objects too, so a layer that is switched off is left out here.
+        if (appstate.showObstacles.peek()) {
+            const plain: THREE.Object3D[] = [];
+            for (const child of this.objObstacles.children) {
+                if (!child.visible) continue;
+                const hit = this.pickGrouped(child as THREE.Mesh, ray);
+                if (hit === null) plain.push(child);
+                else if (hit) hits.push(hit);
+            }
+            hits.push(...this.raycaster.intersectObjects(plain, true));
+        }
         hits.push(...this.raycaster.intersectObjects(this.objPlants.children.filter(x => x.visible), true));
         if (appstate.showTerrain.peek()) hits.push(...this.raycaster.intersectObjects(this.objTerrain.children, true));
         hits.sort((a, b) => a.distance - b.distance);
@@ -672,6 +795,31 @@ export class ThreeRenderer implements IViewportRenderer {
         const ref = hits.length > 0 ? (hits[0].object.userData as MeshUserData)?.ref : undefined;
         applyPick(ref, clicks, ray);
     }
+
+    //three tests every triangle of a mesh, which for the imported layers and the facade is a
+    //few million per mouse move. Their objects' boxes are already known to GroupPicker, so the
+    //ray only meets the triangles of the objects whose box it enters.
+    private pickGrouped(mesh: THREE.Mesh, ray: Ray): THREE.Intersection | undefined | null {
+        const ref = (mesh.userData as MeshUserData)?.ref;
+        const obstacle = ref?.type === 'obstacle' ? ref.obstacle as Obstacle : undefined;
+        const source = obstacle?.meshData, groups = obstacle?.groups;
+        if (!obstacle || !source || !groups || groups.length === 0) return null;
+        let covered = mesh.userData.groupsCover as boolean | undefined;
+        if (covered === undefined) {
+            covered = groups.reduce((n, g) => n + g.indexCount, 0) === source.indices.length;
+            mesh.userData.groupsCover = covered;
+        }
+        if (!covered) return null;
+        const inverse = this.pickInverse.copy(mesh.matrixWorld).invert();
+        const o = new THREE.Vector3(ray.o.x, ray.o.y, ray.o.z).applyMatrix4(inverse);
+        const d = new THREE.Vector3(ray.d.x, ray.d.y, ray.d.z).transformDirection(inverse);
+        const hit = pickGroup(source, groups, { o: { x: o.x, y: o.y, z: o.z }, d: { x: d.x, y: d.y, z: d.z } }, obstacle.groupHidden);
+        if (!hit) return undefined;
+        const point = new THREE.Vector3(o.x + d.x * hit.t, o.y + d.y * hit.t, o.z + d.z * hit.t).applyMatrix4(mesh.matrixWorld);
+        return { distance: point.distanceTo(new THREE.Vector3(ray.o.x, ray.o.y, ray.o.z)), point, object: mesh } as THREE.Intersection;
+    }
+
+    private pickInverse = new THREE.Matrix4();
 
     pickCancel() {
         applyPick(undefined, Clicks.None, { o: { x: 0, y: 0, z: 0 }, d: { x: 0, y: 0, z: 1 } });

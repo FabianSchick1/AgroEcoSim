@@ -1009,9 +1009,18 @@ export class WebGPURenderer implements IViewportRenderer {
         const mapping = this.obstacleMapping;
         for (const obstacle of appstate.obstacles.peek()) {
             const o = obstacle as any;
-            const layout = mapping.values !== undefined && o.meshData && o.groups
-                ? obstacleMappingGeometry(o.meshData, o.groups, mapping.values)
+            //A layer switched off in the Environment tab. Apart from the global switch, which
+            //hides every obstacle at once.
+            if (!o.visible.peek()) continue;
+            //One layout serves both reasons a merged mesh is drawn in ranges: objects coloured
+            //by a measurement, and objects switched off one by one.
+            const layout = o.meshData && o.groups && (mapping.values !== undefined || o.groupHidden)
+                ? obstacleMappingGeometry(o.meshData, o.groups, mapping.values, o.groupHidden, o.groupHiddenRevision)
                 : undefined;
+            //An environment layer stays out of the voxel field. Its extent is a city tile, and
+            //the grid is fitted to what is injected: at a fixed cell budget that is a 2.6 m cell,
+            //and the plants' own shadows - the reason the field exists - would be gone.
+            const layerFlags = o.layer ? IFlags.ExcludeFromGI : IFlags.None;
             if (o.meshData) {
                 o.meshGeom = registerGeometry(`obstacle:${o.uid}`, layout?.mesh ?? o.meshData);
             }
@@ -1021,7 +1030,7 @@ export class WebGPURenderer implements IViewportRenderer {
 
             //A measured obstacle is painted per named object and drawn unlit, so the value is not
             //modulated by which way the wall faces.
-            const paint = mapping.values !== undefined
+            const paint = mapping.values !== undefined && !o.vertexAlbedo
                 ? writeObstacleColors(o.meshData, o.groups, mapping.values, mapping.range[0], mapping.range[1])
                 : 'unpaintable';
             const painted = paint !== 'unpaintable';
@@ -1044,9 +1053,13 @@ export class WebGPURenderer implements IViewportRenderer {
                 //colours, which the inject kernel never reads), and the kernel injects
                 //inst.color.rgb + inst.emissive.rgb - so it occludes correctly and bleeds
                 //exactly nothing, which is what an unlit readout surface should do.
-                inst.flags = IFlags.DoubleSided | IFlags.FlatShaded | IFlags.VertexColorsEmissive;
+                inst.flags = IFlags.DoubleSided | IFlags.FlatShaded | IFlags.VertexColorsEmissive | layerFlags;
                 if (layout) {
-                    const measuredCount = layout.mesh.indices.length - layout.contextCount;
+                    const measuredCount = layout.measuredCount;
+                    //Whatever is hidden sits past the end of both ranges and is simply not drawn.
+                    if (!(layout.contextCount && measuredCount))
+                        inst.indexRange = { first: 0, count: layout.contextCount + measuredCount };
+                    if (layout.contextCount + measuredCount === 0) inst.flags |= IFlags.Hidden;
                     if (layout.contextCount && measuredCount) {
                         inst.indexRange = { first: 0, count: layout.contextCount };
                         const measured = list.push();
@@ -1062,9 +1075,40 @@ export class WebGPURenderer implements IViewportRenderer {
             } else {
                 inst.color = paletteColor(obstacle.palette, obstacle.state.peek());
                 inst.emissive = { r: 0, g: 0, b: 0 };
-                inst.flags = IFlags.DoubleSided | IFlags.FlatShaded | IFlags.DepthBias;
+                //A layer goes without the terrain bias: its highlights are drawn on its own
+                //surfaces with the mapping bias, which a slope-scaled bias here would out-bid
+                //on every wall seen at an angle.
+                inst.flags = IFlags.DoubleSided | IFlags.FlatShaded | layerFlags | (o.layer ? IFlags.None : IFlags.DepthBias);
+                if (o.vertexAlbedo) {
+                    inst.color = { r: 1, g: 1, b: 1 };
+                    inst.flags |= IFlags.VertexColors;
+                }
+                if (layout) {
+                    inst.indexRange = { first: 0, count: layout.contextCount + layout.measuredCount };
+                    if (layout.contextCount + layout.measuredCount === 0) inst.flags |= IFlags.Hidden;
+                }
             }
             inst.ref = { type: 'obstacle', obstacle };
+
+            //Hovered, selected and facade objects, drawn once more over the mesh in their own
+            //colour. An instance with an index range and nothing else: no buffer is rewritten,
+            //so a hover costs what a hover should. Excluded from the field, which also keeps
+            //its signature - and with it the re-injection - still while the cursor moves.
+            if (o.groups && o.groupHighlights.length > 0)
+                for (const highlight of o.groupHighlights) {
+                    const group = o.groups[highlight.group];
+                    if (!group || group.indexCount === 0) continue;
+                    const first = layout ? layout.groupFirst[highlight.group] : group.indexFirst;
+                    if (first < 0) continue;
+                    const marked = list.push();
+                    marked.geom = inst.geom;
+                    marked.model.set(inst.model);
+                    marked.color = highlight.color;
+                    marked.emissive = { r: 0, g: 0, b: 0 };
+                    marked.flags = IFlags.DoubleSided | IFlags.FlatShaded | IFlags.MappingDepthBias | IFlags.ExcludeFromGI;
+                    marked.indexRange = { first, count: group.indexCount };
+                    marked.ref = { type: 'obstacle', obstacle };
+                }
             if (o.meshData) {
                 const version = layout?.version ?? 0;
                 if (this.obstacleIndexVersions.get(o.meshGeom) !== version) {
