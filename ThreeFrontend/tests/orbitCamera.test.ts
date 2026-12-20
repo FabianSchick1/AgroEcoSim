@@ -122,6 +122,18 @@ describe('OrbitCamera pan', () => {
 });
 
 describe('OrbitCamera pose round-trip', () => {
+    test('a city view gains depth precision and can still zoom back to close-up scale', () => {
+        const city = { ...pose, far: 6000, position: { x: 0, y: 1000, z: 0 } };
+        const c = new OrbitCamera(city);
+        const farPose = c.getPose();
+        expect(farPose.near).toBeGreaterThan(5);
+        //Switching backends carries the resolved near plane in the pose.
+        const carried = new OrbitCamera(farPose);
+        for (let i = 0; i < 250; ++i) carried.dolly(-1);
+        expect(distance(carried)).toBeLessThan(1);
+        expect(carried.getPose().near).toBe(0.05);
+    });
+
     test('setPose then getPose preserves the camera', () => {
         const c = new OrbitCamera();
         c.setPose(pose);

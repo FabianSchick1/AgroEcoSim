@@ -48,6 +48,9 @@ export const enum IFlags {
     DepthBias = 16,
     /** A small depth preference for measured faces over coplanar context. */
     MappingDepthBias = 128,
+    /** Display-only priorities for flat map overlays, below object highlights. */
+    SurfaceDepthBias = 512,
+    RoadDepthBias = 1024,
     /**
      * Keep out of the GI density field. Set on terrain.
      *

@@ -24,7 +24,7 @@ export type PipelineSet = {
     coneTraceLayout: GPUBindGroupLayout;
 };
 
-const VARIANTS: PipelineVariant[] = ['opaqueFront', 'opaqueDouble', 'opaqueDoubleBias', 'opaqueDoubleMapping'];
+const VARIANTS: PipelineVariant[] = ['opaqueFront', 'opaqueDouble', 'opaqueDoubleBias', 'opaqueDoubleMapping', 'opaqueDoubleSurface', 'opaqueDoubleRoad'];
 
 function primitiveFor(variant: PipelineVariant): GPUPrimitiveState {
     return {
@@ -54,6 +54,13 @@ function depthStencilFor(variant: PipelineVariant, sampleCount: number): GPUDept
         const units = DEPTH_FORMAT === 'depth32float' ? OBSTACLE_MAPPING_FLOAT_DEPTH_UNITS : OBSTACLE_MAPPING_DEPTH_UNITS;
         state.depthBias = units * DEPTH_BIAS_TOWARDS_CAMERA;
         state.depthBiasSlopeScale = OBSTACLE_MAPPING_DEPTH_SLOPE * DEPTH_BIAS_TOWARDS_CAMERA;
+    }
+    if (variant === 'opaqueDoubleSurface' || variant === 'opaqueDoubleRoad') {
+        //Map overlays keep testing against real geometry. Their fixed draw order settles
+        //overlaps without sharing a quantized depth value with each other.
+        state.depthWriteEnabled = false;
+        state.depthBias = (DEPTH_FORMAT === 'depth32float' ? 8 : 4) * DEPTH_BIAS_TOWARDS_CAMERA;
+        state.depthBiasSlopeScale = 0;
     }
     void sampleCount;
     return state;

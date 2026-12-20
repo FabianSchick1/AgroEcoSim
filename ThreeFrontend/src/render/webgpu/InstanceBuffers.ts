@@ -29,7 +29,7 @@ export type DrawBucket = {
 };
 
 /** Only fixed-function state forks a pipeline; shading differences ride in `flags`. */
-export type PipelineVariant = 'opaqueFront' | 'opaqueDouble' | 'opaqueDoubleBias' | 'opaqueDoubleMapping';
+export type PipelineVariant = 'opaqueFront' | 'opaqueDouble' | 'opaqueDoubleBias' | 'opaqueDoubleMapping' | 'opaqueDoubleSurface' | 'opaqueDoubleRoad';
 
 function alignTo(value: number, alignment: number): number {
     return Math.ceil(value / alignment) * alignment;
@@ -37,9 +37,14 @@ function alignTo(value: number, alignment: number): number {
 
 function variantFor(flags: number): PipelineVariant {
     if (flags & IFlags.MappingDepthBias) return 'opaqueDoubleMapping';
+    if (flags & IFlags.RoadDepthBias) return 'opaqueDoubleRoad';
+    if (flags & IFlags.SurfaceDepthBias) return 'opaqueDoubleSurface';
     if (flags & IFlags.DepthBias) return 'opaqueDoubleBias';
     return flags & IFlags.DoubleSided ? 'opaqueDouble' : 'opaqueFront';
 }
+
+const drawOrder = (variant: PipelineVariant) => variant === 'opaqueDoubleMapping' ? 3
+    : variant === 'opaqueDoubleRoad' ? 2 : variant === 'opaqueDoubleSurface' ? 1 : 0;
 
 export class InstanceBuffers {
     private device: GPUDevice;
@@ -93,7 +98,8 @@ export class InstanceBuffers {
         this.buckets.length = 0;
 
         let slot = 0;
-        for (const g of groups.values()) {
+        const ordered = Array.from(groups.values()).sort((a, b) => drawOrder(a.variant) - drawOrder(b.variant));
+        for (const g of ordered) {
             const fullSlice = atlas.ensure(g.geom);
             if (!fullSlice) continue;           // geometry not registered yet
             const range = list.items[g.items[0]].indexRange;

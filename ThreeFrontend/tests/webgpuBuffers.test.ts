@@ -66,6 +66,22 @@ function listOf(count: number, flags = IFlags.None): InstanceList {
     return list;
 }
 
+test('flat map overlays draw after solids in category order, then highlights, regardless of insertion order', () => {
+    const { device } = fakeDevice();
+    const buffers = new InstanceBuffers(device);
+    const list = listOf(4, IFlags.DoubleSided);
+    list.items[0].flags |= IFlags.RoadDepthBias;
+    list.items[1].flags |= IFlags.MappingDepthBias;
+    list.items[3].flags |= IFlags.SurfaceDepthBias;
+    buffers.pack(list, atlas);
+    expect(buffers.buckets.map(b => b.variant)).toEqual([
+        'opaqueDouble', 'opaqueDoubleSurface', 'opaqueDoubleRoad', 'opaqueDoubleMapping',
+    ]);
+    //Pick ids follow the packed order, retaining the object drawn in each bucket.
+    expect(buffers.refFor(1)).toBe(list.items[2].ref);
+    expect(buffers.refFor(3)).toBe(list.items[0].ref);
+});
+
 describe('InstanceBuffers sizing', () => {
     test('every allocation is a multiple of 4, across many growth steps', () => {
         const { device, created } = fakeDevice();

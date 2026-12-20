@@ -7,6 +7,7 @@
 import { CameraPose } from '../IViewportRenderer';
 import { CAMERA_FAR, CAMERA_NEAR, Mat4, createMat4, lookAt, multiply, perspectiveReversedZ } from '../core/Mat4';
 import { Vec3, add, sub, length } from '../core/Vec3';
+import { environmentCameraNear } from '../core/EnvironmentDepth';
 
 const MIN_POLAR = 1e-6;
 const MAX_POLAR = Math.PI - 1e-6;
@@ -54,7 +55,7 @@ export class OrbitCamera {
             target: { ...this.target },
             up: { ...this.up },
             fovY: this.fovY,
-            near: this.near,
+            near: environmentCameraNear(this.radius, this.far, this.near),
             far: this.far,
         };
     }
@@ -81,7 +82,8 @@ export class OrbitCamera {
     /** Positive `ticks` dollies out, matching a positive wheel deltaY. */
     dolly(ticks: number) {
         this.radius *= Math.pow(ZOOM_SCALE, -ticks);
-        this.radius = Math.max(this.near * 2, Math.min(this.far * 0.5, this.radius));
+        const minimum = this.far > CAMERA_FAR ? CAMERA_NEAR : this.near;
+        this.radius = Math.max(minimum * 2, Math.min(this.far * 0.5, this.radius));
     }
 
     /** Screen-space pan: moves the target in the camera's own right/up plane. */
@@ -111,7 +113,8 @@ export class OrbitCamera {
     projection(aspect: number): Mat4 {
         //Depth range [0,1]: three's projection is GL-style [-1,1] and reusing it here would
         //clip everything nearer than the midpoint.
-        return perspectiveReversedZ((this.fovY * Math.PI) / 180, aspect, this.near, this.far, this.projM);
+        const near = environmentCameraNear(this.radius, this.far, this.near);
+        return perspectiveReversedZ((this.fovY * Math.PI) / 180, aspect, near, this.far, this.projM);
     }
 
     viewProjection(aspect: number): Mat4 {

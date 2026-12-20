@@ -37,6 +37,19 @@ carries state between runs, so two identical requests produce different plants.
   `Preview()`, and that call never arrives. Leave it off.
 - Headless needs `--use-angle=swiftshader` or there is no WebGL2 context to render into.
 
+## Environment depth and navigation
+
+`environmentdepth.mjs` constructs differently triangulated terrain, surfaces and roads at city
+scale, with a real roof above them. It compares four camera poses against the road-only reference,
+reverses upload order, and checks that the roof still occludes the map. Trusted mouse events verify
+that orbit, pan and navigation buttons leave selection alone, while a stationary left click selects.
+
+```bash
+CHROME=/path/to/chrome node tools/visual/environmentdepth.mjs 'http://localhost:8080/?gpu=0&debughook=1'
+```
+
+Run with `gpu=1` and the WebGPU flags below for the other backend. No external datasets are needed.
+
 ## Fixture location
 
 Chromium's snap confinement cannot read `/tmp`, so copy the fixture under `$HOME` first:

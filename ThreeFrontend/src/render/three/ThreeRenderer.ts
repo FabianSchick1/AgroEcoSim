@@ -32,6 +32,7 @@ import { createMat4, Mat4, CAMERA_FAR, CAMERA_NEAR } from '../core/Mat4';
 import { paletteColor } from '../core/SelectionPalette';
 import { Ray } from '../core/Ray';
 import { pickGroup } from '../core/GroupPicker';
+import { environmentCameraNear, environmentDepthRank } from '../core/EnvironmentDepth';
 import { backgroundColor } from '../../helpers/Selection';
 import { FrameLighting, shadowBounds } from '../core/Lighting';
 import type { SkyCube } from '../core/SkyTexture';
@@ -257,6 +258,7 @@ export class ThreeRenderer implements IViewportRenderer {
         this.renderPending = requestAnimationFrame(() => {
             this.renderPending = 0;
             if (this.disposed || !this.renderer || !this.camera) return;
+            this.updateCameraDepth();
             this.renderer.render(this.scene, this.camera);
         });
     };
@@ -264,6 +266,7 @@ export class ThreeRenderer implements IViewportRenderer {
     //--- camera ----------------------------------------------------------------------------
 
     getCameraPose(): CameraPose {
+        this.updateCameraDepth();
         const c = this.camera;
         const t = this.controls?.target;
         return {
@@ -292,6 +295,16 @@ export class ThreeRenderer implements IViewportRenderer {
     }
 
     //--- geometry resolution ----------------------------------------------------------------
+
+    private updateCameraDepth() {
+        if (!this.camera || !this.controls) return;
+        const c = this.camera;
+        const near = environmentCameraNear(c.position.distanceTo(this.controls.target), c.far, c.near);
+        if (near !== c.near) {
+            c.near = near;
+            c.updateProjectionMatrix();
+        }
+    }
 
     private geometryFor(id: number): THREE.BufferGeometry {
         const data = getGeometry(id);
@@ -648,6 +661,14 @@ export class ThreeRenderer implements IViewportRenderer {
                 mesh.userData.mappingIndexVersion = undefined;
                 const c = obstacle.vertexAlbedo ? { r: 1, g: 1, b: 1 } : paletteColor(obstacle.palette, obstacle.state.value);
                 const material = mesh.material as THREE.MeshLambertMaterial;
+                const rank = environmentDepthRank(obstacle.category);
+                //Map overlays test against real geometry but do not compete for depth with
+                //one another. Surfaces precede roads, regardless of upload order.
+                mesh.renderOrder = rank * 10;
+                material.depthWrite = rank === 0;
+                material.polygonOffset = !obstacle.layer || rank > 0;
+                material.polygonOffsetFactor = obstacle.layer ? 0 : -2;
+                material.polygonOffsetUnits = rank > 0 ? -4 : 0;
                 material.color.setRGB(c.r, c.g, c.b);
                 if (material.vertexColors !== obstacle.vertexAlbedo) {
                     material.vertexColors = obstacle.vertexAlbedo;
@@ -724,6 +745,7 @@ export class ThreeRenderer implements IViewportRenderer {
             }
             marked.geometry = geometry;
             marked.material = this.highlightMaterial(highlight.color);
+            marked.renderOrder = 30;
             marked.visible = true;
             ++used;
         }
@@ -758,6 +780,7 @@ export class ThreeRenderer implements IViewportRenderer {
 
     pick(clientX: number, clientY: number, clicks: Clicks) {
         if (!this.renderer || !this.camera || !appstate.performPicking.peek()) return;
+        this.updateCameraDepth();
 
         const dom = this.renderer.domElement;
         const rect = dom.getBoundingClientRect();
@@ -790,7 +813,8 @@ export class ThreeRenderer implements IViewportRenderer {
         }
         hits.push(...this.raycaster.intersectObjects(this.objPlants.children.filter(x => x.visible), true));
         if (appstate.showTerrain.peek()) hits.push(...this.raycaster.intersectObjects(this.objTerrain.children, true));
-        hits.sort((a, b) => a.distance - b.distance);
+        hits.sort((a, b) => Math.abs(a.distance - b.distance) < 1e-6
+            ? b.object.renderOrder - a.object.renderOrder : a.distance - b.distance);
 
         const ref = hits.length > 0 ? (hits[0].object.userData as MeshUserData)?.ref : undefined;
         applyPick(ref, clicks, ray);
@@ -908,7 +932,9 @@ export class ThreeRenderer implements IViewportRenderer {
         let resolve: ResolvePass | undefined;
 
         try {
-            const camera = new THREE.PerspectiveCamera(pose.fovY, width / height, pose.near, pose.far);
+            const distance = Math.hypot(pose.position.x - pose.target.x, pose.position.y - pose.target.y, pose.position.z - pose.target.z);
+            const camera = new THREE.PerspectiveCamera(pose.fovY, width / height,
+                environmentCameraNear(distance, pose.far, pose.near), pose.far);
             camera.position.set(pose.position.x, pose.position.y, pose.position.z);
             camera.up.set(pose.up.x, pose.up.y, pose.up.z);
             camera.lookAt(pose.target.x, pose.target.y, pose.target.z);

@@ -23,6 +23,7 @@ import { registerGeometry } from './core/GeometryStore';
 import { ThreeRenderer } from './three/ThreeRenderer';
 import { Clicks } from './core/Picking';
 import { SelectionGesture } from './core/SelectionGesture';
+import { CAMERA_FAR, CAMERA_NEAR } from './core/Mat4';
 import { urlBackendOverride } from './supportsWebGPU';
 
 /**
@@ -527,7 +528,8 @@ function voxelDebugRequest(): VoxelDebugRequest {
 function applyCameraFar(renderer: IViewportRenderer | undefined, far: number) {
     if (!renderer) return;
     const pose = renderer.getCameraPose();
-    if (pose.far !== far) renderer.setCameraPose({ ...pose, far });
+    if (pose.far !== far) renderer.setCameraPose({ ...pose, far,
+        near: pose.far > CAMERA_FAR && far <= CAMERA_FAR ? CAMERA_NEAR : pose.near });
 }
 
 function obstacleInputs(): ObstacleFrameInputs {

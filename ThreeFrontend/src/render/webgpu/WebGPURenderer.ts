@@ -10,6 +10,7 @@ import {
     PlantFrameInputs, SeedFrameInputs, TerrainFrameInputs, VisibilityInputs,
 } from '../IViewportRenderer';
 import { Clicks, applyPick, toNDC } from '../core/Picking';
+import { environmentDepthRank } from '../core/EnvironmentDepth';
 import { InstanceList, IFlags } from '../core/InstanceList';
 import { buildPlants } from '../core/BuildScene';
 import { Geom } from '../core/GeometryIds';
@@ -1079,7 +1080,9 @@ export class WebGPURenderer implements IViewportRenderer {
                 //A layer goes without the terrain bias: its highlights are drawn on its own
                 //surfaces with the mapping bias, which a slope-scaled bias here would out-bid
                 //on every wall seen at an angle.
-                inst.flags = IFlags.DoubleSided | IFlags.FlatShaded | layerFlags | (o.layer ? IFlags.None : IFlags.DepthBias);
+                const rank = environmentDepthRank(o.category);
+                const depthFlags = rank === 2 ? IFlags.RoadDepthBias : rank === 1 ? IFlags.SurfaceDepthBias : IFlags.None;
+                inst.flags = IFlags.DoubleSided | IFlags.FlatShaded | layerFlags | (o.layer ? depthFlags : IFlags.DepthBias);
                 if (o.vertexAlbedo) {
                     inst.color = { r: 1, g: 1, b: 1 };
                     inst.flags |= IFlags.VertexColors;
