@@ -13,7 +13,7 @@ import { SelectionState } from '../../helpers/Selection';
 import { EncodePlantName } from '../../helpers/Plant';
 import { pickGroup, rotateY } from './GroupPicker';
 
-export enum Clicks { None, Down, Up, Double }
+export enum Clicks { None, Down, Up, Double, Click }
 
 export interface ISeedRef { type: 'seed'; seed: any }
 export interface IObstacleRef { type: 'obstacle'; obstacle: any }
@@ -53,7 +53,7 @@ export function pickingLogic(clicks: Clicks, target: ISelectable, ray: Ray) {
         if (target.state.value == 'selecthover')
             target.grab(ray);
     }
-    else if (clicks === Clicks.Up) {
+    else if (clicks === Clicks.Up || clicks === Clicks.Click) {
         if (target.state.value == 'grab')
             target.ungrab('selecthover');
     }
@@ -123,14 +123,16 @@ export function applyPick(ref: DataRef | undefined, clicks: Clicks, ray: Ray) {
         appstate.clearObstacleHovers(obstaclePick);
         appstate.clearTerrainHovers(terrainPick);
 
-        if (clicks === Clicks.Double) {
+        if (clicks === Clicks.Double || clicks === Clicks.Click) {
             for (const layer of appstate.layers.peek())
                 if (layer !== layerPick) layer.setSelected(-1);
+        }
+        if (clicks === Clicks.Double) {
             appstate.clearSeedSelects(seedPick);
             appstate.clearObstacleSelects(obstaclePick);
             appstate.clearTerrainSelects(terrainPick);
         }
-        if (clicks === Clicks.Up) {
+        if (clicks === Clicks.Up || clicks === Clicks.Click) {
             appstate.clearSeedGrabs(seedPick);
             appstate.clearObstacleGrabs(obstaclePick);
         }
@@ -144,7 +146,7 @@ export function applyPick(ref: DataRef | undefined, clicks: Clicks, ray: Ray) {
 /**
  * Resolves a pick on a layer's merged mesh to one of its objects.
  *
- * Hover follows the cursor; a press selects. There is no grab: an imported object is where its
+ * Hover follows the cursor; a completed click selects. There is no grab: an imported object is where its
  * dataset says it is.
  */
 function pickLayerObject(obstacle: any, clicks: Clicks, ray: Ray) {
@@ -160,8 +162,8 @@ function pickLayerObject(obstacle: any, clicks: Clicks, ray: Ray) {
     };
     const hit = pickGroup(obstacle.meshData, obstacle.groups, local, obstacle.groupHidden);
     const index = hit ? hit.group : -1;
-    if (clicks === Clicks.Down) {
-        if (index >= 0) layer.setSelected(layer.selected.peek() === index ? -1 : index);
+    if (clicks === Clicks.Click) {
+        layer.setSelected(layer.selected.peek() === index ? -1 : index);
     } else if (clicks === Clicks.Double) {
         layer.setSelected(index);
     } else if (clicks === Clicks.None)

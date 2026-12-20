@@ -22,6 +22,7 @@ import { Geom, leafGeomKey } from './core/GeometryIds';
 import { registerGeometry } from './core/GeometryStore';
 import { ThreeRenderer } from './three/ThreeRenderer';
 import { Clicks } from './core/Picking';
+import { SelectionGesture } from './core/SelectionGesture';
 import { urlBackendOverride } from './supportsWebGPU';
 
 /**
@@ -309,9 +310,16 @@ export default function RendererHost() {
 
     const pick = (e: MouseEvent, clicks: Clicks) => rendererRef.current?.pick(e.clientX, e.clientY, clicks);
     const hover = useRef<{ event?: MouseEvent; frame: number }>({ frame: 0 });
+    const gesture = useRef(new SelectionGesture());
+    const cancelHover = () => {
+        if (hover.current.frame) cancelAnimationFrame(hover.current.frame);
+        hover.current = { frame: 0 };
+    };
+    useEffect(() => cancelHover, []);
     //A hover is a continuous signal: one pick per frame is all that can be shown, and none while
     //a button is down and nothing is being dragged, because then the camera is the one moving.
     const hoverPick = (e: MouseEvent) => {
+        gesture.current.move(e);
         if (e.buttons !== 0 && appstate.grabbed.peek().length === 0
             && !appstate.obstacles.peek().some(o => o.state.peek() === 'grab')) return;
         hover.current.event = e;
@@ -327,11 +335,27 @@ export default function RendererHost() {
     return <div
         id="main3Dviewport"
         ref={divRef}
-        onMouseMove={e => hoverPick(e as MouseEvent)}
-        onMouseDown={e => pick(e as MouseEvent, Clicks.Down)}
-        onMouseUp={e => pick(e as MouseEvent, Clicks.Up)}
-        onDblClick={e => pick(e as MouseEvent, Clicks.Double)}
-        onMouseLeave={() => rendererRef.current?.pickCancel()}
+        onPointerMove={e => hoverPick(e as MouseEvent)}
+        onPointerDown={e => {
+            cancelHover();
+            if (gesture.current.down(e)) pick(e as MouseEvent, Clicks.Down);
+        }}
+        onPointerUp={e => {
+            cancelHover();
+            const clicked = gesture.current.up(e);
+            if (clicked !== undefined) pick(e as MouseEvent, clicked ? Clicks.Click : Clicks.Up);
+        }}
+        onDblClick={e => { if (gesture.current.double(e)) pick(e as MouseEvent, Clicks.Double); }}
+        onPointerCancel={() => {
+            cancelHover();
+            gesture.current.cancel();
+            rendererRef.current?.pickCancel();
+        }}
+        onPointerLeave={() => {
+            cancelHover();
+            gesture.current.cancel();
+            rendererRef.current?.pickCancel();
+        }}
     />;
 }
 

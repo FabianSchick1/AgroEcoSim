@@ -123,7 +123,7 @@ describe('EnvironmentLayer', () => {
         const world = { x: cz, z: -cx };
         appstate.layers.value = [layer];
         appstate.obstacles.value = [o];
-        applyPick({ type: 'obstacle', obstacle: o }, Clicks.Down, { o: { x: world.x, y: box.max.y + 50, z: world.z }, d: { x: 0, y: -1, z: 0 } });
+        applyPick({ type: 'obstacle', obstacle: o }, Clicks.Click, { o: { x: world.x, y: box.max.y + 50, z: world.z }, d: { x: 0, y: -1, z: 0 } });
         expect(layer.selected.peek()).toBe(1);
     });
 
@@ -217,6 +217,10 @@ describe('group picking', () => {
         expect(layer.hovered.peek()).toBe(1);
         expect(o.state.peek()).toBe('none');
         applyPick({ type: 'obstacle', obstacle: o }, Clicks.Down, down(-25, 20));
+        expect(layer.selected.peek()).toBe(-1);
+        applyPick({ type: 'obstacle', obstacle: o }, Clicks.Up, down(-25, 20));
+        expect(layer.selected.peek()).toBe(-1);
+        applyPick({ type: 'obstacle', obstacle: o }, Clicks.Click, down(-25, 20));
         expect(layer.selected.peek()).toBe(0);
         applyPick(undefined, Clicks.None, down(0, 0));
         expect(layer.hovered.peek()).toBe(-1);
@@ -233,14 +237,14 @@ describe('deselecting', () => {
         const box = groupBounds(o.meshData!, o.groups!, 0);
         const cx = (box.min.x + box.max.x) / 2 + o.px.peek(), cz = (box.min.z + box.max.z) / 2 + o.pz.peek();
         const ray = { o: { x: cx, y: 500, z: cz }, d: { x: 0, y: -1, z: 0 } };
-        applyPick({ type: 'obstacle', obstacle: o }, Clicks.Down, ray);
+        applyPick({ type: 'obstacle', obstacle: o }, Clicks.Click, ray);
         expect(layer.selected.peek()).toBe(0);
-        applyPick({ type: 'obstacle', obstacle: o }, Clicks.Down, ray);
+        applyPick({ type: 'obstacle', obstacle: o }, Clicks.Click, ray);
         expect(layer.selected.peek()).toBe(-1);
-        applyPick({ type: 'obstacle', obstacle: o }, Clicks.Down, ray);
+        applyPick({ type: 'obstacle', obstacle: o }, Clicks.Click, ray);
         applyPick(undefined, Clicks.Double, ray);
         expect(layer.selected.peek()).toBe(-1);
-        applyPick({ type: 'obstacle', obstacle: o }, Clicks.Down, ray);
+        applyPick({ type: 'obstacle', obstacle: o }, Clicks.Click, ray);
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
         expect(layer.selected.peek()).toBe(-1);
     });

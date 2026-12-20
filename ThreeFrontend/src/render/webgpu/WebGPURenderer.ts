@@ -267,6 +267,7 @@ export class WebGPURenderer implements IViewportRenderer {
 
     dispose() {
         this.disposed = true;
+        this.pendingPicks.length = 0;
         //Cancel the coalesced render before the device goes away.
         if (this.renderPending !== 0) { cancelAnimationFrame(this.renderPending); this.renderPending = 0; }
         this.detachInput();
@@ -1261,11 +1262,17 @@ export class WebGPURenderer implements IViewportRenderer {
      * No full-resolution id buffer is needed, and nothing has to be redrawn when the camera
      * moves - which is what makes this compatible with render-on-demand.
      */
+    private pendingPicks: { clientX: number; clientY: number; clicks: Clicks }[] = [];
+
     pick(clientX: number, clientY: number, clicks: Clicks) {
         if (!this.gpu || !this.targets || !this.pipelines || !appstate.performPicking.peek()) return;
         //Dropping a pick while one is in flight keeps latency bounded; a hover is a
         //continuous signal, so a missed sample is invisible.
-        if (this.pickInFlight) return;
+        if (this.pickInFlight) {
+            //Only hover samples are expendable. Clicks and releases must survive a busy GPU.
+            if (clicks !== Clicks.None) this.pendingPicks.push({ clientX, clientY, clicks });
+            return;
+        }
 
         const canvas = this.gpu.canvas;
         const rect = canvas.getBoundingClientRect();
@@ -1333,7 +1340,10 @@ export class WebGPURenderer implements IViewportRenderer {
             applyPick(ref, clicks, ray);
             //The frame uniform still holds the pick projection; restore the normal view.
             this.renderOnce();
-        }).catch(() => { this.pickInFlight = false; });
+        }).catch(() => { this.pickInFlight = false; }).finally(() => {
+            const next = this.pendingPicks.shift();
+            if (next) this.pick(next.clientX, next.clientY, next.clicks);
+        });
     }
 
     /**
