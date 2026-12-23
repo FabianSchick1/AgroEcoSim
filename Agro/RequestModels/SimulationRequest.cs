@@ -281,6 +281,13 @@ public record SimulationRequest
     /// File name of the scene model
     /// </summary>
     public string? FieldModelPath { get; init; }
+
+    /// <summary>
+    /// How the field model's coordinates are read: its unit, its vertical axis and an optional correction of its size.
+    /// Absent, as in every request stored before it existed, it is metres with Z up.
+    /// </summary>
+    /// <remarks>Seeds are already in the scene's metres; a client that reads a model differently has to move them along.</remarks>
+    public FieldModelFrame? FieldModelFrame { get; init; }
     /// <summary>
     /// Regex that matches the names of all pots in the scene where plants can be seeded
     /// </summary>

@@ -19,14 +19,18 @@ public readonly struct TerrainBufferItem
     /// re-runnable has to record the source's identity here or never.
     /// </summary>
     public readonly string? ModelHash;
+    /// <summary>The unit, axes and size the coordinates are read with. The axes are already applied
+    /// to <see cref="DataV2"/>; the scale is applied when the soil is built.</summary>
+    public readonly FieldModelFrame Frame = FieldModelFrame.Default;
 
     public TerrainBufferItem(ImportedObjData terrain)
     {
         Data = terrain;
     }
 
-    public TerrainBufferItem(ImportedObjDataV2 terrain, string? modelHash = null)
+    public TerrainBufferItem(ImportedObjDataV2 terrain, string? modelHash = null, FieldModelFrame? frame = null)
     {
+        Frame = frame ?? FieldModelFrame.Default;
         DataV2 = terrain;
         ModelHash = modelHash;
     }
@@ -35,11 +39,11 @@ public readonly struct TerrainBufferItem
 public interface ITerrainBuffer
 {
     string Add(ImportedObjData terrain);
-    string Add(string terrain, CoordinateSystem coords, string? modelHash = null);
+    string Add(string terrain, FieldModelFrame frame, string? modelHash = null);
     bool TryGetV2(string key, out ImportedObjDataV2 data);
     /// <summary>As <see cref="TryGetV2(string, out ImportedObjDataV2)"/>, and also reports where the
-    /// source OBJ was filed, so the run that uses this model can be re-run later.</summary>
-    bool TryGetV2(string key, out ImportedObjDataV2 data, out string? modelHash);
+    /// source OBJ was filed and how it is read, so the run that uses this model can be re-run later.</summary>
+    bool TryGetV2(string key, out ImportedObjDataV2 data, out string? modelHash, out FieldModelFrame frame);
 }
 
 public enum CoordinateSystem : byte { Unknown = 0,
@@ -197,8 +201,14 @@ public class TerrainBuffer : ITerrainBuffer
         }
     }
 
-    public string Add(string obj, CoordinateSystem coords, string? modelHash = null)
+    /// <summary>
+    /// Parses a field model. X runs along the facade; what is up comes from the frame, and the third
+    /// axis follows from it. An upload and every rebuild of a stored run go through here, so none of
+    /// them can mirror or turn a facade against the others.
+    /// </summary>
+    public string Add(string obj, FieldModelFrame frame, string? modelHash = null)
     {
+        var coords = frame.Up == UpAxis.Y ? CoordinateSystem.RH_rightPX_upPY : CoordinateSystem.RH_rightPX_upPZ;
         var lines = obj.Replace("\r", "").Split('\n');
 
         var vertices = new List<string>(lines.Length >> 1);
@@ -358,7 +368,7 @@ public class TerrainBuffer : ITerrainBuffer
         lock (TerrainPerConnection)
         {
             var key = Guid.NewGuid().ToString();
-            TerrainPerConnection[key] = new(terrain, modelHash);
+            TerrainPerConnection[key] = new(terrain, modelHash, frame);
             var toRemove = new List<string>();
             var now = DateTime.UtcNow;
 
@@ -391,9 +401,9 @@ public class TerrainBuffer : ITerrainBuffer
         }
     }
 
-    public bool TryGetV2(string key, out ImportedObjDataV2 data) => TryGetV2(key, out data, out _);
+    public bool TryGetV2(string key, out ImportedObjDataV2 data) => TryGetV2(key, out data, out _, out _);
 
-    public bool TryGetV2(string key, out ImportedObjDataV2 data, out string? modelHash)
+    public bool TryGetV2(string key, out ImportedObjDataV2 data, out string? modelHash, out FieldModelFrame frame)
     {
         lock (TerrainPerConnection)
         {
@@ -402,12 +412,14 @@ public class TerrainBuffer : ITerrainBuffer
                 TerrainPerConnection.Remove(key);
                 data = result.DataV2;
                 modelHash = result.ModelHash;
+                frame = result.Frame;
                 return true;
             }
             else
             {
                 data = default;
                 modelHash = null;
+                frame = FieldModelFrame.Default;
                 return false;
             }
         }

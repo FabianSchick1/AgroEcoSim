@@ -17,18 +17,18 @@ import {
 } from "./helpers/ObstacleLight";
 import { canDeflate, deflateBytes, inflateBytes } from "./helpers/deflate";
 import { ALTITUDE, AZIMUTH, AZIMUTH_OFFSETS, DEFAULT_INITIAL_DATE, LATITUDE, LONGITUDE, SolarSite } from "./helpers/Sun";
-import { convertCoordsTo_RH_rightPX_upPY } from "./helpers/CoordinateSystem";
 import { LIGHTING_OFF, LightingOptions, SHADOW_NORMAL_OFFSET_TEXELS, lightingFromLegacyTier } from "./render/core/Lighting";
 import { Species } from "./helpers/Species";
 import { IObjImport, Parse } from "./helpers/ObjParser";
 import { BoxTerrainItem, ITerrainItem, MeshTerrainItem } from "./helpers/Terrain";
-import { CoordinateSystem } from "./helpers/CoordinateSystem";
 import { IStoredRun, camelizeTopLevel } from "./helpers/StoredRun";
 import { ObstacleCategory } from "./helpers/ObstacleCategory";
 import {
     EnvironmentLayer, EnvironmentLayerDescriptor, EnvironmentObject, GeoReference,
-    applyDescriptor, categoryKinds, categoryOfKind, describeLayer,
+    LayerAlignment, LayerCutout, LayerPlacement,
+    applyDescriptor, categoryKinds, categoryOfKind, describeLayer, describeWithCutout, moveCutout, readCutout, readPlacement,
 } from "./helpers/EnvironmentLayer";
+import { DEFAULT_FRAME, FieldModelFrame, FieldModelReading, MAX_FIT, MIN_FIT, fromFile, readFrame } from "./helpers/FieldModel";
 import { groupBounds, rotateY } from "./render/core/GroupPicker";
 import { FacadeAlignment, FacadeReference, facadeShape, readSiteReference } from "./helpers/FacadeAlignment";
 import { CAMERA_FAR } from "./render/core/Mat4";
@@ -375,13 +375,13 @@ function forgetRun() {
  * Deliberately quiet: no run id, no server, or a run the server has forgotten all end with the
  * page in exactly the state it would have been in anyway.
  */
-async function recoverRun() {
+async function recoverRun(): Promise<boolean> {
     let saved = '';
-    try { saved = sessionStorage.getItem('agro.runId') ?? ''; } catch { return; }
-    if (!saved) return;
+    try { saved = sessionStorage.getItem('agro.runId') ?? ''; } catch { return false; }
+    if (!saved) return false;
 
     const meta = await fetchStoredRun(saved);
-    if (!meta) { forgetRun(); return; }
+    if (!meta) { forgetRun(); return false; }
 
     st.runId.value = saved;
     refreshHistoryBudget();
@@ -393,17 +393,18 @@ async function recoverRun() {
     //just as much as a finished one - draws its plants floating in an empty field, which reads as
     //a broken scene rather than as a reload. The store keeps it for exactly this.
     await st.restoreStoredTerrain(saved, meta.hasTerrain, meta.fieldModelName);
+    st.adoptStoredModel(meta);
     //And the scenario behind it. A reload empties the editor, so without this the run comes back
     //as frames over the right trays with somebody else's species, seeds and length beside them -
     //and Fork from that state would carry the defaults rather than the run.
     try { await st.restoreStoredScenario(saved); }
     catch (err) { console.warn(`Could not restore the scenario of run ${saved}:`, err); }
-    if (await syncTimelineToIndex(saved, true) === 0) { forgetRun(); return; }
+    if (await syncTimelineToIndex(saved, true) === 0) { forgetRun(); return true; }
 
     //A finished run needs no socket at all: its timeline is final and its frames come over REST.
     //That is the common case - reloading to look at a run that has ended - and it should not
     //open a websocket to do nothing.
-    if (meta.status !== 'running') return;
+    if (meta.status !== 'running') return true;
 
     //Still computing, so put the tab back into the state it was in before the reload.
     //
@@ -421,6 +422,102 @@ async function recoverRun() {
         st.playing.value = PlayState.ForwardWaiting;
     });
     st.previewRequest.value = true;
+    return true;
+}
+
+const WORKSPACE_KEY = 'agro.workspace';
+
+/**
+ * Brings back what was loaded before the page was reloaded: the layers, the facade, the site.
+ *
+ * Only names and switches are kept in the browser. The files are on the server, under the hash of
+ * their content, so nothing is dropped or uploaded a second time.
+ */
+async function restoreWorkspace() {
+    let saved: any;
+    try { saved = JSON.parse(localStorage.getItem(WORKSPACE_KEY) ?? 'null'); } catch { return; }
+    if (!saved) return;
+    batch(() => {
+        for (const [category, s] of Object.entries(saved.categories ?? {}) as [string, any][]) {
+            const target = st.categorySwitches[Number(category) as ObstacleCategory];
+            if (!target) continue;
+            target.visible.value = s?.visible ?? true;
+            target.simulate.value = s?.simulate ?? target.simulate.peek();
+        }
+        const site = saved.site;
+        if (site) {
+            st.latitude.value = site.latitude ?? st.latitude.peek();
+            st.longitude.value = site.longitude ?? st.longitude.peek();
+            st.altitude.value = site.altitude ?? st.altitude.peek();
+            st.azimuthBase.value = site.azimuthBase ?? st.azimuthBase.peek();
+            st.azimuthOffset.value = site.azimuthOffset ?? st.azimuthOffset.peek();
+        }
+        st.facadeReference.value = saved.reference ?? {};
+    });
+    await st.restoreEnvironment(saved.geoReference, saved.layers);
+
+    const facade = saved.facade;
+    //Without its model there is nothing to cut out of the building.
+    if (!facade?.hash) { await st.forgetAlignment(); return; }
+    batch(() => {
+        st.fieldItemRegex.value = facade.regex ?? st.fieldItemRegex.peek();
+        st.fieldItemRegexMaterial.value = facade.regexMaterial ?? st.fieldItemRegexMaterial.peek();
+        st.fieldResolution.value = facade.resolution ?? st.fieldResolution.peek();
+    });
+    let problem: string | undefined;
+    try { problem = await st.openFieldModel(facade.hash, facade.name ?? '', readFrame(facade.frame)); }
+    catch (err) { console.warn('The facade model was not restored:', err); problem = `${facade.name} could not be loaded.`; }
+    batch(() => {
+        st.fieldModelMessage.value = problem ?? '';
+        if (!problem) return;
+        //Still the facade of this scene: the next reload or run asks the server for it again.
+        st.fieldModelHash.value = facade.hash;
+        st.fieldModelPath.value = facade.name ?? '';
+        st.fieldModelFrame.value = readFrame(facade.frame);
+    });
+    if (saved.alignment) st.facadeAlignment.value = FacadeAlignment.from(saved.alignment);
+}
+
+/** Keeps `restoreWorkspace`'s memory up to date from here on. */
+function rememberWorkspace() {
+    effect(() => {
+        try { store(); }
+        //An effect that throws would break the click that woke it.
+        catch (err) { console.warn('The scene is not remembered:', err); }
+    });
+
+    function store() {
+        //Every read below ends up in the text, so none of them can be optimised away with its subscription.
+        const layers = st.layers.value.map(layer => ({ ...describeLayer(layer), revision: layer.revision.value }));
+        const hash = st.fieldModelHash.value;
+        const text = JSON.stringify({
+            geoReference: st.geoReference.value,
+            categories: Object.fromEntries(Object.entries(st.categorySwitches)
+                .map(([category, s]) => [category, { visible: s.visible.value, simulate: s.simulate.value }])),
+            site: {
+                latitude: st.latitude.value, longitude: st.longitude.value, altitude: st.altitude.value,
+                azimuthBase: st.azimuthBase.value, azimuthOffset: st.azimuthOffset.value,
+            },
+            layers,
+            facade: hash ? {
+                hash, name: st.fieldModelPath.value, frame: st.fieldModelFrame.value,
+                regex: st.fieldItemRegex.value, regexMaterial: st.fieldItemRegexMaterial.value, resolution: st.fieldResolution.value,
+            } : undefined,
+            reference: st.facadeReference.value,
+            alignment: st.facadeAlignment.value,
+        });
+        try {
+            if (layers.length > 0 || hash) localStorage.setItem(WORKSPACE_KEY, text);
+            else localStorage.removeItem(WORKSPACE_KEY);
+        } catch { /* private mode, or full */ }
+    }
+}
+
+async function resumeWork() {
+    try { if (!await recoverRun()) await restoreWorkspace(); }
+    catch (err) { console.warn('Could not restore the last scene:', err); }
+    rememberWorkspace();
+    void st.refreshDatasets();
 }
 
 /**
@@ -813,6 +910,33 @@ function refreshHistoryBudget() {
     st.historyBudget.value = historyBudgetBytes(!!st.runId.peek());
 }
 
+/** What the server builds a layer from, besides the file itself. */
+type LayerSource = { extent?: number[]; ground?: string[]; placement?: LayerPlacement; cutout?: LayerCutout };
+
+/** A file in the server's library. Mirrors `StoredDataset` in AgroServer/Models/DatasetModels.cs. */
+export type StoredDataset = {
+    hash: string;
+    kind: string;
+    name: string;
+    size: number;
+    added: string;
+    used: string;
+    /** A stored run was built from it. */
+    inUse: boolean;
+};
+
+/** The connection that was given the facade model on screen; the server keeps one model per connection. */
+let fieldModelConnection: string | null = null;
+
+/** Why the server refused something, in its own words where it gave any. */
+async function refusal(res: Response, what: string) {
+    const reason = (await res.text()).trim();
+    if (reason.length > 0) return reason;
+    return res.status === 404
+        ? `The running simulation server has no ${what}: it is an older build. Rebuild and restart it.`
+        : `The server refused the request (HTTP ${res.status}).`;
+}
+
 const grounded = (category: ObstacleCategory) =>
     category === ObstacleCategory.Tree || category === ObstacleCategory.Road || category === ObstacleCategory.Surface;
 
@@ -1025,7 +1149,12 @@ class State {
         [ObstacleCategory.Road]: { visible: signal(true), simulate: signal(false) },
         [ObstacleCategory.Surface]: { visible: signal(true), simulate: signal(false) },
         [ObstacleCategory.Terrain]: { visible: signal(true), simulate: signal(false) },
+        //A reconstruction shows the buildings a second time.
+        [ObstacleCategory.Reconstruction]: { visible: signal(true), simulate: signal(false) },
     };
+    /** The files the server keeps. */
+    datasets = signal<StoredDataset[]>([]);
+    datasetsStatus = signal("");
     facadeReference = signal<FacadeReference>({});
     facadeAlignment = signal<FacadeAlignment | undefined>(undefined);
     facadeAlignStatus = signal("");
@@ -1044,7 +1173,7 @@ class State {
         const origin = this.geoReference.value;
         let reach = 0;
         for (const layer of this.layers.value) {
-            if (layer.isMissing) continue;
+            if (!layer.obstacle) continue;
             const e = origin?.originE ?? layer.anchorE, n = origin?.originN ?? layer.anchorN;
             const dx = Math.max(Math.abs(layer.envelope[0] - e), Math.abs(layer.envelope[3] - e));
             const dz = Math.max(Math.abs(layer.envelope[1] - n), Math.abs(layer.envelope[4] - n));
@@ -1311,6 +1440,11 @@ class State {
     }
 
     fieldModelPath = signal("");
+    /** Names the facade model's source on the server, and how its coordinates are read. */
+    fieldModelHash = signal("");
+    fieldModelFrame = signal<FieldModelFrame>(DEFAULT_FRAME);
+    /** What the server found out about its unit and axes. */
+    fieldModelMessage = signal("");
     fieldItemRegex = signal("erde");
     fieldItemRegexMaterial = signal(true);
     fieldModelData?: string = undefined;
@@ -1356,6 +1490,8 @@ class State {
         ContactEngine: this.contactEngine.value,
         FieldItemRegexMaterial: this.fieldItemRegexMaterial.value,
         FieldModelPath: this.fieldModelPath.value,
+        //For running the stored request outside the server; the server knows the frame of the model it was given.
+        FieldModelFrame: this.fieldModelHash.value ? { Unit: this.fieldModelFrame.value.unit, Up: this.fieldModelFrame.value.up, Fit: this.fieldModelFrame.value.fit } : undefined,
         //Lineage, and where to get the terrain from when this tab has not uploaded one. Null
         //rather than "" - the server treats an empty string as a run id and looks it up.
         ParentRunId: this.lineageParentRunId.value || null,
@@ -1373,14 +1509,16 @@ class State {
     }
 
     private environmentRequest() {
-        const layers = this.layers.peek().filter(layer => !layer.isMissing);
+        const layers = this.layers.peek().filter(layer => !layer.isMissing && !layer.isUnplaced);
         return layers.length === 0 ? null : layers.map(layer => ({
             Hash: layer.hash,
             Kind: categoryKinds[layer.category] ?? "buildings",
             Name: layer.name,
-            Simulate: layer.simulate.peek() && (this.categorySwitches[layer.category]?.simulate.peek() ?? true),
+            Simulate: !layer.isUndrawn && layer.simulate.peek() && (this.categorySwitches[layer.category]?.simulate.peek() ?? true),
             Extent: layer.extent ?? null,
             Ground: layer.ground ?? null,
+            Placement: layer.placement,
+            Cutout: layer.cutout,
             Excluded: layer.excludedIds(),
             FacadeBuildings: layer.facadeIds(),
         }));
@@ -1408,7 +1546,7 @@ class State {
         this.environmentStatus.value = `Reading ${f.name} ...`;
         try {
             const res = await fetch(
-                `${location.protocol}//${BackendURI}/simulation/environment?kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(f.name)}${this.layerQuery(extent, ground)}`,
+                `${location.protocol}//${BackendURI}/simulation/environment?kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(f.name)}${this.layerQuery({ extent, ground })}`,
                 { method: 'post', body: f, headers: { 'Content-Type': 'application/octet-stream' } });
             if (!res.ok) {
                 //A 400 carries the reason in plain words: not XML, no buildings, and so on.
@@ -1424,16 +1562,189 @@ class State {
                 : 'The server answered with something that is not a layer.';
             if (layer) {
                 this.fetchReport(layer);
-                const sibling = category === ObstacleCategory.Road ? ObstacleCategory.Surface : category === ObstacleCategory.Surface ? ObstacleCategory.Road : undefined;
-                if (sibling !== undefined) await this.fetchLayer(layer.hash, sibling, extent, ground);
-                if (!grounded(category)) await this.refreshGrounded();
+                await this.followUp(layer.hash, category, extent, ground);
             }
         } catch (err) {
             console.warn('Environment upload failed:', err);
             this.environmentStatus.value = 'The upload failed. Is the simulation server running?';
         } finally {
             this.environmentBusy.value = false;
+            void this.refreshDatasets();
         }
+    }
+
+    /** What else changes once a layer has arrived: the FMZK's other half, whatever stands on it, meshes it can place. */
+    private followUp = async (hash: string, category: ObstacleCategory, extent?: number[], ground?: string[]) => {
+        const sibling = category === ObstacleCategory.Road ? ObstacleCategory.Surface : category === ObstacleCategory.Surface ? ObstacleCategory.Road : undefined;
+        if (sibling !== undefined) await this.fetchLayer(hash, sibling, { extent, ground });
+        if (!grounded(category)) await this.refreshGrounded();
+        if (category === ObstacleCategory.Building) await this.refreshPlacements();
+    }
+
+    //--- meshes without map coordinates ----------------------------------------------------------
+
+    /**
+     * Uploads triangle meshes and places them against the loaded buildings.
+     *
+     * A frame file (.json, .prj) dropped with a mesh says where the mesh belongs, and is checked. A
+     * mesh without one is placed by its shape alone. A frame file on its own goes to the mesh that
+     * is already there.
+     */
+    uploadReconstructions = async (files: File[]) => {
+        if (this.environmentBusy.peek()) return;
+        const isFrame = (f: File) => /\.(json|prj)$/i.test(f.name);
+        const frames = files.filter(isFrame), meshes = files.filter(f => !isFrame(f));
+        const loaded = this.layers.peek().filter(l => l.category === ObstacleCategory.Reconstruction && !l.isMissing);
+        if (!this.buildingExtent()) {
+            this.environmentStatus.value = 'Load the buildings first: reconstructions are placed against them.';
+            return;
+        }
+        if (frames.length > 1 || (frames.length === 1 && (meshes.length || loaded.length) !== 1)) {
+            this.environmentStatus.value = 'Drop one mesh with its frame file at a time.';
+            return;
+        }
+        this.environmentBusy.value = true;
+        try {
+            const frame = frames.length > 0 ? await frames[0].text() : undefined;
+            if (meshes.length === 0 && frame !== undefined)
+                await this.placeMesh(loaded[0].hash, loaded[0].name, frame);
+            for (const mesh of meshes) {
+                this.environmentStatus.value = `Reading ${mesh.name} ...`;
+                const res = await fetch(`${location.protocol}//${BackendURI}/simulation/environment/mesh?name=${encodeURIComponent(mesh.name)}`,
+                    { method: 'post', body: mesh, headers: { 'Content-Type': 'application/octet-stream' } });
+                if (!res.ok) { this.environmentStatus.value = await refusal(res, 'mesh import'); continue; }
+                const stored = await res.json();
+                await this.placeMesh(stored.hash, stored.name, frame);
+            }
+        } catch (err) {
+            console.warn('Mesh upload failed:', err);
+            this.environmentStatus.value = 'The upload failed. Is the simulation server running?';
+        } finally {
+            this.environmentBusy.value = false;
+            void this.refreshDatasets();
+        }
+    }
+
+    /** Has the server place a mesh, and shows the result. A mesh without a place keeps its card, which says why. */
+    private placeMesh = async (hash: string, name: string, frame?: string) => {
+        this.environmentStatus.value = `Placing ${name} ...`;
+        const loaded = this.layers.peek().filter(l => !l.isMissing);
+        const of = (category: ObstacleCategory) => loaded.filter(l => l.category === category).map(l => l.hash);
+        const res = await fetch(`${location.protocol}//${BackendURI}/simulation/environment/${hash}/place`, {
+            method: 'post', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                Buildings: of(ObstacleCategory.Building), Terrain: of(ObstacleCategory.Terrain),
+                Extent: this.buildingExtent(), Crs: this.geoReference.peek()?.crs, Frame: frame,
+            }),
+        });
+        if (!res.ok) { this.environmentStatus.value = await refusal(res, 'mesh alignment'); return; }
+        const alignment: LayerAlignment = await res.json();
+        const category = ObstacleCategory.Reconstruction;
+        const previous = this.layers.peek().find(l => l.hash === hash && l.category === category);
+        const placement = readPlacement(alignment.placement);
+        if (placement) {
+            const cutout = this.facadeCutout();
+            const descriptor = { ...(previous ? describeLayer(previous) : { simulate: true }), placement, cutout, alignment };
+            const layer = await this.fetchLayer(hash, category, { placement, cutout }, descriptor);
+            this.environmentStatus.value = layer ? `${name}: ${alignment.message}` : `${name} was placed but could not be loaded.`;
+            return;
+        }
+        this.replaceLayer(previous, EnvironmentLayer.unplaced(hash, name, category, alignment));
+        this.environmentStatus.value = `${name} was not placed. ${alignment.message}`;
+    }
+
+    /** Places a mesh again, for example after more buildings were loaded. */
+    placeAgain = async (layer: EnvironmentLayer) => {
+        if (this.environmentBusy.peek()) return;
+        this.environmentBusy.value = true;
+        try { await this.placeMesh(layer.hash, layer.name); }
+        catch (err) {
+            console.warn(`Could not place ${layer.name}:`, err);
+            this.environmentStatus.value = 'The alignment request failed. Is the simulation server running?';
+        }
+        finally { this.environmentBusy.value = false; }
+    }
+
+    /** New buildings can confirm or place what could not be placed before. */
+    private refreshPlacements = async () => {
+        for (const layer of this.layers.peek())
+            if (layer.category === ObstacleCategory.Reconstruction && (layer.isUnplaced || layer.alignment?.state === 'unchecked'))
+                await this.placeMesh(layer.hash, layer.name);
+    }
+
+    private replaceLayer(previous: EnvironmentLayer | undefined, next: EnvironmentLayer) {
+        batch(() => {
+            this.layers.value = [...this.layers.peek().filter(l => l !== previous), next];
+            if (previous) this.obstacles.value = this.obstacles.peek().filter(o => o.layer !== previous);
+            this.needsRender.value = true;
+        });
+    }
+
+    //--- the files the server keeps ----------------------------------------------------------------
+
+    refreshDatasets = async () => {
+        try {
+            const res = await fetch(`${location.protocol}//${BackendURI}/simulation/datasets`);
+            if (!res?.ok) return;
+            const list = await res.json();
+            if (Array.isArray(list)) this.datasets.value = list;
+        } catch (err) {
+            console.warn('Could not list the stored files:', err);
+        }
+    }
+
+    /** Takes a file off the list. Runs that were built from it keep it. */
+    removeDataset = async (dataset: StoredDataset) => {
+        try {
+            const res = await fetch(`${location.protocol}//${BackendURI}/simulation/datasets/${dataset.hash}`, { method: 'delete' });
+            this.datasetsStatus.value = res.ok ? '' : `The server could not remove ${dataset.name} (HTTP ${res.status}).`;
+        } catch (err) {
+            this.datasetsStatus.value = 'The server does not answer.';
+        }
+        await this.refreshDatasets();
+    }
+
+    /** Loads a file the server already has, exactly as if it had been dropped again. */
+    openDataset = async (dataset: StoredDataset) => {
+        if (this.environmentBusy.peek()) return;
+        this.environmentBusy.value = true;
+        this.datasetsStatus.value = `Loading ${dataset.name} ...`;
+        try {
+            if (dataset.kind === 'facade') {
+                const problem = await this.openFieldModel(dataset.hash, dataset.name);
+                this.datasetsStatus.value = problem ?? '';
+                return;
+            }
+            const category = categoryOfKind(dataset.kind);
+            const extent = category === ObstacleCategory.Building ? undefined : this.buildingExtent();
+            if (category !== ObstacleCategory.Building && !extent) {
+                this.datasetsStatus.value = 'Load the buildings first: everything else is placed against them.';
+                return;
+            }
+            if (category === ObstacleCategory.Reconstruction) {
+                await this.placeMesh(dataset.hash, dataset.name);
+                this.datasetsStatus.value = '';
+                return;
+            }
+            const ground = grounded(category) ? this.groundHashes() : undefined;
+            const layer = await this.fetchLayer(dataset.hash, category, { extent, ground });
+            this.datasetsStatus.value = layer ? '' : `The server could not load ${dataset.name}.`;
+            if (layer) await this.followUp(dataset.hash, category, extent, ground);
+        } catch (err) {
+            console.warn(`Could not load ${dataset.name}:`, err);
+            this.datasetsStatus.value = `Could not load ${dataset.name}. Is the simulation server running?`;
+        } finally {
+            this.environmentBusy.value = false;
+        }
+    }
+
+    /** Tries again to fetch a layer the server did not have, or did not answer for. */
+    reloadLayer = async (layer: EnvironmentLayer) => {
+        const kept: Partial<EnvironmentLayerDescriptor> = layer.kept ?? {};
+        if (await this.fetchLayer(layer.hash, layer.category, kept, kept))
+            this.environmentStatus.value = '';
+        else
+            this.environmentStatus.value = `The server does not have ${layer.name}.`;
     }
 
     /**
@@ -1443,7 +1754,7 @@ class State {
      * buildings are true to the compass, so from here on the scene's axes are too.
      */
     addLayerFromBlob = (bytes: Uint8Array, descriptor?: Partial<EnvironmentLayerDescriptor>,
-        placement?: { extent?: number[]; ground?: string[] }): EnvironmentLayer | undefined => {
+        source?: LayerSource): EnvironmentLayer | undefined => {
         let layer: EnvironmentLayer;
         try {
             layer = new EnvironmentLayer(new BinaryReader(bytes).readEnvironmentLayer(), bytes);
@@ -1453,8 +1764,11 @@ class State {
         }
 
         const previous = this.layers.peek().find(x => x.hash === layer.hash && x.category === layer.category);
-        layer.extent = placement?.extent ?? descriptor?.extent;
-        layer.ground = placement?.ground ?? descriptor?.ground;
+        layer.extent = source?.extent ?? descriptor?.extent;
+        layer.ground = source?.ground ?? descriptor?.ground;
+        layer.placement = source ? source.placement : descriptor?.placement;
+        layer.cutout = source ? source.cutout : descriptor?.cutout;
+        layer.alignment = descriptor?.alignment;
         layer.categoryVisible = this.categorySwitches[layer.category]?.visible.peek() ?? true;
         batch(() => {
             const first = this.geoReference.peek() === undefined;
@@ -1512,13 +1826,17 @@ class State {
         ];
     }
 
-    layerQuery(extent?: number[], ground?: string[], check?: string[], category?: ObstacleCategory) {
+    layerQuery(source: LayerSource, check?: string[], category?: ObstacleCategory) {
+        const { extent, ground, placement, cutout } = source;
         const crs = this.geoReference.peek()?.crs ?? this.layers.peek().find(l => l.crs)?.crs ?? '';
-        let query = category === ObstacleCategory.Road || category === ObstacleCategory.Surface ? `&kind=${categoryKinds[category]}` : '';
+        let query = category === ObstacleCategory.Road || category === ObstacleCategory.Surface || category === ObstacleCategory.Reconstruction
+            ? `&kind=${categoryKinds[category]}` : '';
+        if (placement) query += `&placement=${encodeURIComponent(JSON.stringify(placement))}`;
+        if (cutout) query += `&cutout=${encodeURIComponent(JSON.stringify(cutout))}`;
         if (extent) query += `&extent=${extent.join(',')}`;
         if (ground && ground.length > 0) query += `&ground=${ground.join(',')}`;
         if (check && check.length > 0) query += `&check=${check.join(',')}`;
-        if ((extent || ground) && crs) query += `&crs=${encodeURIComponent(crs)}`;
+        if ((extent || ground || placement) && crs) query += `&crs=${encodeURIComponent(crs)}`;
         return query;
     }
 
@@ -1527,18 +1845,18 @@ class State {
             ? this.layers.peek().filter(l => l.category === ObstacleCategory.Building && !l.isMissing).map(l => l.hash)
             : undefined;
         try {
-            const res = await fetch(`${location.protocol}//${BackendURI}/simulation/environment/${layer.hash}/report?${this.layerQuery(layer.extent, layer.ground, check, layer.category).slice(1)}`);
+            const res = await fetch(`${location.protocol}//${BackendURI}/simulation/environment/${layer.hash}/report?${this.layerQuery(layer, check, layer.category).slice(1)}`);
             if (res.ok) layer.report.value = await res.json();
         } catch (err) {
             console.warn(`No report for ${layer.name}:`, err);
         }
     }
 
-    fetchLayer = async (hash: string, category: ObstacleCategory, extent?: number[], ground?: string[], descriptor?: Partial<EnvironmentLayerDescriptor>) => {
+    fetchLayer = async (hash: string, category: ObstacleCategory, source: LayerSource, descriptor?: Partial<EnvironmentLayerDescriptor>) => {
         try {
-            const res = await fetch(`${location.protocol}//${BackendURI}/simulation/environment/${hash}?${this.layerQuery(extent, ground, undefined, category).slice(1)}`);
+            const res = await fetch(`${location.protocol}//${BackendURI}/simulation/environment/${hash}?${this.layerQuery(source, undefined, category).slice(1)}`);
             if (!res.ok) return undefined;
-            const layer = this.addLayerFromBlob(new Uint8Array(await res.arrayBuffer()), descriptor, { extent, ground });
+            const layer = this.addLayerFromBlob(new Uint8Array(await res.arrayBuffer()), descriptor, source);
             if (layer) this.fetchReport(layer);
             return layer;
         } catch (err) {
@@ -1552,15 +1870,66 @@ class State {
         for (const layer of this.layers.peek()) {
             if (!grounded(layer.category) || layer.isMissing) continue;
             if ((layer.ground ?? []).join(',') === ground.join(',')) continue;
-            try {
-                const res = await fetch(`${location.protocol}//${BackendURI}/simulation/environment/${layer.hash}?${this.layerQuery(layer.extent, ground, undefined, layer.category).slice(1)}`);
-                if (!res.ok) continue;
-                const next = this.addLayerFromBlob(new Uint8Array(await res.arrayBuffer()), describeLayer(layer), { extent: layer.extent, ground });
-                if (next) this.fetchReport(next);
-            } catch (err) {
-                console.warn(`Could not set ${layer.name} on the new ground:`, err);
-            }
+            await this.fetchLayer(layer.hash, layer.category, { extent: layer.extent, ground }, describeLayer(layer));
         }
+    }
+
+    //--- the facade's box ----------------------------------------------------------------------------
+
+    /** The box the facade model fills, on the map, and where the scene's origin was when it was measured. */
+    private facadeBox: { box: LayerCutout; at: GeoReference } | undefined;
+    /** Cutting takes a request per layer. They run one after the other, and only the newest box counts. */
+    private cutting: Promise<void> = Promise.resolve();
+    private cutTurn = 0;
+
+    /** The box as the scene lies on the map now. The facade stands still in the scene, so on the map its box moves along. */
+    private facadeCutout(): LayerCutout | undefined {
+        const origin = this.geoReference.peek();
+        if (!this.facadeBox || !origin) return undefined;
+        const { box, at } = this.facadeBox;
+        const unmoved = (['originE', 'originN', 'originH', 'rotation'] as const).every(key => (at[key] ?? 0) === (origin[key] ?? 0));
+        return unmoved ? box : moveCutout(box, at, origin);
+    }
+
+    private setFacadeBox(cutout: LayerCutout | undefined) {
+        const origin = this.geoReference.peek();
+        this.facadeBox = cutout && origin ? { box: { ...cutout, objects: undefined }, at: origin } : undefined;
+    }
+
+    /**
+     * Takes the box the facade model fills out of its building and out of every reconstruction, or
+     * puts everything back when there is none.
+     *
+     * Only the box: the rest of the building stays and keeps shading the plants. When the server
+     * cannot do it, the whole facade building stays out of the simulation as before.
+     */
+    private cutFacadeOut = (): Promise<void> => {
+        const turn = ++this.cutTurn;
+        this.cutting = this.cutting.then(() => this.applyCutout(turn))
+            .catch(err => console.warn('The facade could not be cut out:', err));
+        return this.cutting;
+    }
+
+    private applyCutout = async (turn: number) => {
+        const box = this.facadeCutout();
+        for (const layer of this.layers.peek()) {
+            if (turn !== this.cutTurn) return;
+            if (layer.isMissing || layer.isUnplaced) continue;
+            const ids = layer.category === ObstacleCategory.Building ? layer.facadeIds() : undefined;
+            const applies = box !== undefined && (layer.category === ObstacleCategory.Reconstruction || (ids !== undefined && ids.length > 0));
+            const cutout = applies ? { ...box!, objects: ids } : undefined;
+            if (JSON.stringify(cutout) === JSON.stringify(layer.cutout)) continue;
+            const source = { extent: layer.extent, ground: layer.ground, placement: layer.placement, cutout };
+            if (!await this.fetchLayer(layer.hash, layer.category, source, describeWithCutout(layer, cutout)))
+                this.facadeAlignStatus.value = `The facade could not be cut out of ${layer.name}. Its facade building is not simulated.`;
+        }
+    }
+
+    /** Marks a building as the one that carries the facade, or takes the mark away. */
+    markFacade = async (layer: EnvironmentLayer, item: EnvironmentObject, facade: boolean) => {
+        layer.setFacade(item, facade);
+        //With an aligned facade only its box is cut out; without the mark the hole closes.
+        if (this.facadeBox) await this.cutFacadeOut();
     }
 
     setCategoryVisible = (category: ObstacleCategory, visible: boolean) => {
@@ -1574,6 +1943,11 @@ class State {
 
     /** Moves the scene origin and redraws every layer at its new offset. */
     setGeoReference = (next: GeoReference) => {
+        this.placeLayers(next);
+        if (this.facadeBox) void this.cutFacadeOut();
+    }
+
+    private placeLayers(next: GeoReference) {
         batch(() => {
             this.geoReference.value = next;
             for (const layer of this.layers.peek()) layer.place(next);
@@ -1708,37 +2082,59 @@ class State {
         }
     }
 
-    alignFacade = async () => {
-        const facade = this.obstacles.peek().find(o => o.category === ObstacleCategory.Facade && o.meshData);
-        const layers = this.layers.peek().filter(layer => !layer.isMissing);
-        if (!facade?.meshData) { this.facadeAlignStatus.value = 'Load the facade model on the Terrain tab first.'; return; }
-        if (layers.length === 0) { this.facadeAlignStatus.value = 'Load the buildings first.'; return; }
-        const shape = facadeShape(facade.meshData.positions, facade.meshData.indices);
-        if (!shape) { this.facadeAlignStatus.value = 'The facade model has no surface facing +Z.'; return; }
+    /** The buildings and the position the facade belongs to, as the server wants them. */
+    private facadeWhere() {
+        const buildings = this.layers.peek().filter(layer => layer.category === ObstacleCategory.Building && !layer.isMissing);
+        if (buildings.length === 0) return undefined;
         const reference = this.facadeReference.peek();
-        const body = {
-            Hashes: layers.filter(layer => layer.category === ObstacleCategory.Building).map(layer => layer.hash),
-            Facade: { MinX: shape.minX, MaxX: shape.maxX, PlaneZ: shape.planeZ },
+        return {
+            Hashes: buildings.map(layer => layer.hash),
             Latitude: reference.latitude ?? null,
             Longitude: reference.longitude ?? null,
             Facing: reference.facing ?? null,
-            Buildings: layers.map(layer => ({ Hash: layer.hash, Ids: layer.facadeIds() })).filter(b => b.Ids.length > 0),
+            Buildings: buildings.map(layer => ({ Hash: layer.hash, Ids: layer.facadeIds() })).filter(b => b.Ids.length > 0),
         };
+    }
+
+    /**
+     * Puts the buildings where the facade model's wall is one of theirs.
+     *
+     * With the buildings known, the model's unit is looked at again: a wall of 38 m beside a model
+     * of 3,774 units settles what the model alone cannot. Afterwards the box the model fills is cut
+     * out of the building, so that its wall does not stand among the trays.
+     */
+    alignFacade = async () => {
+        if (this.facadeAlignBusy.peek()) return;
+        const loaded = () => this.obstacles.peek().find(o => o.category === ObstacleCategory.Facade && o.meshData);
+        const where = this.facadeWhere();
+        if (!loaded()) { this.facadeAlignStatus.value = 'Load the facade model on the Terrain tab first.'; return; }
+        if (!where) { this.facadeAlignStatus.value = 'Load the buildings first.'; return; }
         this.facadeAlignBusy.value = true;
         this.facadeAlignStatus.value = 'Aligning ...';
         try {
+            if (this.fieldModelHash.peek()) {
+                const problem = await this.readFieldModel({ Where: where, Current: this.fieldModelFrame.peek() });
+                if (problem) console.warn('The unit of the facade model was not checked:', problem);
+            }
+            const mesh = loaded()?.meshData;
+            const shape = mesh && facadeShape(mesh.positions, mesh.indices);
+            if (!shape) { this.facadeAlignStatus.value = 'The facade model has no surface facing +Z.'; return; }
+            const layers = this.layers.peek().filter(layer => !layer.isMissing);
+            const body = {
+                ...where,
+                Facade: {
+                    MinX: shape.minX, MaxX: shape.maxX, PlaneZ: shape.planeZ,
+                    MinY: shape.minY, MaxY: shape.maxY, MinZ: shape.minZ, MaxZ: shape.maxZ,
+                },
+                Terrain: layers.filter(layer => layer.category === ObstacleCategory.Terrain).map(layer => layer.hash),
+                Extent: this.buildingExtent(),
+            };
             const res = await fetch(`${location.protocol}//${BackendURI}/simulation/environment/align`,
                 { method: 'post', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } });
-            if (!res.ok) {
-                const reason = (await res.text()).trim();
-                this.facadeAlignStatus.value = res.status === 404 && reason.length === 0
-                    ? 'The running simulation server has no facade alignment: it is an older build. Rebuild and restart it.'
-                    : reason.length > 0 ? reason : `The server refused the alignment (HTTP ${res.status}).`;
-                return;
-            }
+            if (!res.ok) { this.facadeAlignStatus.value = await refusal(res, 'facade alignment'); return; }
             const result = FacadeAlignment.from(await res.json());
             batch(() => {
-                this.setGeoReference(result.geoReference);
+                this.placeLayers(result.geoReference);
                 const layer = layers.find(x => x.hash === result.layerHash);
                 const item = layer?.objects.find(o => o.info.id === result.buildingId);
                 if (layer && item && !item.facade.peek()) layer.setFacade(item, true);
@@ -1746,12 +2142,37 @@ class State {
                 this.facadeAlignment.value = result;
                 this.facadeAlignStatus.value = '';
             });
+            this.setFacadeBox(result.cutout);
+            await this.cutFacadeOut();
         } catch (err) {
             console.warn('Facade alignment failed:', err);
             this.facadeAlignStatus.value = 'The alignment request failed. Is the simulation server running?';
         } finally {
             this.facadeAlignBusy.value = false;
         }
+    }
+
+    /**
+     * Makes the facade model as wide as its piece of wall, or gives it back its own size.
+     *
+     * One factor for the whole model: trays, soil and seeds move together, plants stay in metres.
+     */
+    fitFacade = async (on: boolean) => {
+        const factor = this.facadeAlignment.peek()?.sizeFactor;
+        const frame = this.fieldModelFrame.peek();
+        if (this.facadeAlignBusy.peek() || (on && factor === undefined)) return;
+        const fit = on ? Math.min(MAX_FIT, Math.max(MIN_FIT, +(frame.fit * factor!).toFixed(5))) : 1;
+        this.facadeAlignBusy.value = true;
+        this.facadeAlignStatus.value = 'Changing the size ...';
+        let problem: string | undefined;
+        try { problem = await this.readFieldModel({ Frame: { ...frame, fit } }); }
+        catch (err) {
+            console.warn('Changing the facade size failed:', err);
+            problem = 'The size could not be changed. Is the simulation server running?';
+        }
+        finally { this.facadeAlignBusy.value = false; }
+        this.facadeAlignStatus.value = problem ?? '';
+        if (!problem) await this.alignFacade();
     }
 
     frameField = () => {
@@ -1772,6 +2193,7 @@ class State {
             this.obstacles.value = this.obstacles.peek().filter(o => !o.layer);
             //A stored request spells it OriginE, a saved session originE.
             this.facadeAlignment.value = undefined;
+            this.facadeBox = undefined;
             const e = geo?.OriginE ?? geo?.originE, n = geo?.OriginN ?? geo?.originN;
             this.geoReference.value = Number.isFinite(e) && Number.isFinite(n)
                 ? { crs: geo.Crs ?? geo.crs ?? '', originE: e, originN: n, originH: geo.OriginH ?? geo.originH ?? 0, rotation: geo.Rotation ?? geo.rotation ?? 0 }
@@ -1789,14 +2211,24 @@ class State {
                 facade: item.FacadeBuildings ?? item.facade ?? [],
                 extent: item.Extent ?? item.extent ?? undefined,
                 ground: item.Ground ?? item.ground ?? undefined,
+                placement: readPlacement(item.Placement ?? item.placement),
+                cutout: readCutout(item.Cutout ?? item.cutout),
+                alignment: item.alignment ?? undefined,
             };
-            const same = (a?: (string | number)[], b?: (string | number)[]) => (a ?? []).join(',') === (b ?? []).join(',');
+            const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
             const category = categoryOfKind(item.Kind ?? item.kind);
+            const name: string = item.Name ?? item.name ?? 'environment';
+            if (category === ObstacleCategory.Reconstruction && !descriptor.placement) {
+                this.layers.value = [...this.layers.peek(), EnvironmentLayer.unplaced(hash, name, category,
+                    descriptor.alignment ?? { state: 'rejected', message: 'It has no placement.' })];
+                continue;
+            }
             let bytes = blobs?.get(`${hash}:${categoryKinds[category]}`) ?? blobs?.get(hash)
-                ?? previous.find(x => x.hash === hash && x.category === category && same(x.extent, descriptor.extent) && same(x.ground, descriptor.ground))?.blob;
+                ?? previous.find(x => x.hash === hash && x.category === category && same(x.extent, descriptor.extent) && same(x.ground, descriptor.ground)
+                    && same(x.placement, descriptor.placement) && same(x.cutout, descriptor.cutout))?.blob;
             if (!bytes && hash) {
                 try {
-                    const res = await fetch(`${location.protocol}//${BackendURI}/simulation/environment/${hash}?${this.layerQuery(descriptor.extent, descriptor.ground, undefined, category).slice(1)}`);
+                    const res = await fetch(`${location.protocol}//${BackendURI}/simulation/environment/${hash}?${this.layerQuery(descriptor, undefined, category).slice(1)}`);
                     if (res.ok) bytes = new Uint8Array(await res.arrayBuffer());
                 } catch (err) {
                     console.warn(`Could not fetch environment layer ${hash}:`, err);
@@ -1806,8 +2238,10 @@ class State {
             if (layer) this.fetchReport(layer);
             else
                 this.layers.value = [...this.layers.peek(),
-                    EnvironmentLayer.missing(hash, item.Name ?? item.name ?? 'environment', category)];
+                    EnvironmentLayer.missing(hash, name, category, descriptor)];
         }
+        const cut = this.layers.peek().find(l => l.cutout ?? l.kept?.cutout);
+        this.setFacadeBox(cut?.cutout ?? cut?.kept?.cutout);
     }
 
     run = async() => {
@@ -1848,6 +2282,16 @@ class State {
 
             if (hubConnection.state == SignalR.HubConnectionState.Connected)
             {
+                try { await this.ensureFieldModel(); }
+                catch (err) {
+                    console.error('The facade model could not be loaded:', err);
+                    batch(() => {
+                        this.fieldModelMessage.value = (err as any)?.message ?? String(err);
+                        this.computing.value = false;
+                        this.renderer.value = "error";
+                    });
+                    return;
+                }
                 console.log(this.requestBody());
                 const prepared = await fetch(`${location.protocol}//${BackendURI}/simulation/upload`, {
                     body: JSON.stringify(this.requestBody()),
@@ -2190,6 +2634,8 @@ class State {
             simHoursPerTick: this.simHoursPerTick,
 
             fieldModelPath: this.fieldModelPath.peek(),
+            fieldModelHash: this.fieldModelHash.peek(),
+            fieldModelFrame: this.fieldModelFrame.peek(),
             fieldItemRegex: this.fieldItemRegex.peek(),
             fieldItemRegexMaterial: this.fieldItemRegexMaterial.peek(),
             fieldModelData: this.fieldModelData,
@@ -2411,6 +2857,11 @@ class State {
                     self.simHoursPerTick = data.simHoursPerTick;
 
                     self.fieldModelPath.value = data.fieldModelPath;
+                    //The server is asked for the model when a run needs it.
+                    self.fieldModelHash.value = data.fieldModelHash ?? '';
+                    self.fieldModelFrame.value = readFrame(data.fieldModelFrame);
+                    self.fieldModelMessage.value = '';
+                    fieldModelConnection = null;
                     self.fieldItemRegex.value = data.fieldItemRegex;
                     self.fieldItemRegexMaterial.value = data.fieldItemRegexMaterial;
                     self.fieldModelData = data.fieldModelData;
@@ -2473,7 +2924,8 @@ class State {
 
         if (hubConnection.state == SignalR.HubConnectionState.Connected)
         {
-            const bufferResponse = await fetch(`${location.protocol}//${BackendURI}/simulation/terrain`, {
+            const where = this.facadeWhere();
+            const res = await fetch(`${location.protocol}//${BackendURI}/simulation/terrain?name=${encodeURIComponent(f.name)}${where ? `&where=${encodeURIComponent(JSON.stringify(where))}` : ''}`, {
                 body: this.fieldModelData,
                 method: 'post',
                 headers: {
@@ -2481,15 +2933,86 @@ class State {
                     'Content-Type': 'text/plain'
                 }
             });
-            const terrainId = await bufferResponse.text();
-            hubConnection.invoke("terrain", terrainId, this.hoursPerTick.value, this.fieldItemRegex.value, this.fieldItemRegexMaterial.value, this.fieldResolution.value);
+            if (!res.ok) { this.fieldModelMessage.value = await refusal(res, 'facade import'); return; }
+            await this.forgetAlignment();
+            await this.showFieldModel(await res.json());
+            void this.refreshDatasets();
         }
+    }
+
+    /**
+     * Loads a facade model the server already has.
+     *
+     * Returns what went wrong, if anything did.
+     */
+    openFieldModel = async (hash: string, name: string, frame?: FieldModelFrame): Promise<string | undefined> => {
+        const problem = await this.readFieldModel(frame ? { Frame: frame } : { Where: this.facadeWhere() }, hash);
+        if (problem) return problem;
+        this.fieldModelRunId.value = '';
+        this.fieldModelData = undefined;
+        this.fieldModelPath.value = name;
+        if (!frame) await this.forgetAlignment();
+        return undefined;
+    }
+
+    /** Asks the server to read a stored model, and shows it when that changed anything. */
+    private readFieldModel = async (request: object, hash = this.fieldModelHash.peek()): Promise<string | undefined> => {
+        if (!hash) return 'Load the facade model again: the server does not have it.';
+        const res = await fetch(`${location.protocol}//${BackendURI}/simulation/terrain/${hash}`,
+            { method: 'post', body: JSON.stringify(request), headers: { 'Content-Type': 'application/json' } });
+        if (!res.ok) return refusal(res, 'facade import');
+        await this.showFieldModel(await res.json());
+        return undefined;
+    }
+
+    /** Takes over a model as the server read it. The seeds of the model that is already loaded go with it. */
+    private showFieldModel = async (json: any) => {
+        const reading: FieldModelReading = { ...json, frame: readFrame(json.frame) };
+        const same = reading.hash !== null && reading.hash === this.fieldModelHash.peek();
+        const previous = this.fieldModelFrame.peek();
+        if (reading.id) {
+            if (hubConnection.state !== SignalR.HubConnectionState.Connected) await start();
+            //The new trays arrive before this returns: the server sends them inside the call.
+            await hubConnection.invoke("terrain", reading.id, this.hoursPerTick.peek(), this.fieldItemRegex.peek(), this.fieldItemRegexMaterial.peek(), this.fieldResolution.peek());
+            fieldModelConnection = hubConnection.connectionId;
+        }
+        batch(() => {
+            this.fieldModelHash.value = reading.hash ?? '';
+            this.fieldModelFrame.value = reading.frame;
+            if (reading.message) this.fieldModelMessage.value = reading.message;
+            if (same) for (const seed of this.seeds.peek()) seed.follow(previous, reading.frame);
+            this.needsRender.value = true;
+        });
+    }
+
+    /** Another model has its own place. */
+    forgetAlignment = async () => {
+        this.facadeAlignment.value = undefined;
+        this.facadeAlignStatus.value = '';
+        this.setFacadeBox(undefined);
+        await this.cutFacadeOut();
+    }
+
+    /**
+     * Makes sure the server simulates the facade this tab is showing.
+     *
+     * The server keeps a model per connection. After a reload, a dropped connection or a loaded
+     * session it has none, and the run would grow the plants on a plain field.
+     */
+    private ensureFieldModel = async () => {
+        const hash = this.fieldModelHash.peek();
+        if (!hash || this.fieldModelRunId.peek() || fieldModelConnection === hubConnection.connectionId) return;
+        const problem = await this.readFieldModel({ Frame: this.fieldModelFrame.peek() }, hash);
+        if (problem) throw new Error(problem);
     }
 
     clearFieldModel = () => {
         this.fieldModelData = undefined;
         this.fieldModelPath.value = "";
         this.fieldModelRunId.value = '';
+        this.fieldModelHash.value = '';
+        this.fieldModelFrame.value = DEFAULT_FRAME;
+        this.fieldModelMessage.value = '';
     }
 
 
@@ -2572,8 +3095,12 @@ class State {
                     const sectionIndex = this.terrainList.findIndex(x => x.id == section.sectionId);
                     if (sectionIndex >= 0)
                     {
-                        seed = convertCoordsTo_RH_rightPX_upPY(seed, CoordinateSystem.RH_rightPX_upPZ);
-                        result.push(new Seed(species.name.peek(), seed.x, seed.y, seed.z, sectionIndex, true));
+                        //in the coordinates of the facade model, so read like the model
+                        const { x, y, z } = seed;
+                        const p = fromFile({ x, y, z }, this.fieldModelFrame.peek());
+                        const planted = new Seed(species.name.peek(), p.x, p.y, p.z, sectionIndex, true);
+                        planted.filePosition = { x, y, z };
+                        result.push(planted);
                     }
                 }
             });
@@ -2731,6 +3258,7 @@ class State {
             //terrains were kept simply has none, and draws its plants over the default field -
             //which is why the panel says whether a run has one before offering to open it.
             await this.restoreStoredTerrain(runId, meta.hasTerrain, meta.fieldModelName);
+            this.adoptStoredModel(meta);
             await this.restoreStoredScenario(runId);
 
             this.runsError.value = '';
@@ -2807,6 +3335,16 @@ class State {
         this.terrainList = [];
         this.obstacles.value = this.obstacles.peek().filter(x => x.category !== ObstacleCategory.Facade);
         this.bumpTerrain();
+    }
+
+    /** The facade model behind a stored run, so that this tab can align it, resize it or run it again. */
+    adoptStoredModel(run: IStoredRun) {
+        batch(() => {
+            this.fieldModelHash.value = run.hasFieldModel ? run.fieldModelHash ?? '' : '';
+            this.fieldModelFrame.value = readFrame(run.fieldModelFrame);
+            this.fieldModelMessage.value = '';
+        });
+        fieldModelConnection = null;
     }
 
     /**
@@ -3156,7 +3694,7 @@ export function skyCoverageAt(series: Float32Array | undefined, timestep: number
 
 export default st;
 //A run this tab started may still be computing, or may have finished while the page was away.
-void recoverRun();
+void resumeWork();
 
 if (typeof window !== 'undefined')
     window.addEventListener('keydown', e => {

@@ -102,6 +102,45 @@ public static class GeoProjection
 	}
 
 	/// <summary>
+	/// Finds a system by its display name, whatever separators and year spelling it is written with
+	/// (<c>MGI_Austria_GK_East</c>, <c>ETRS_1989_UTM_Zone_33N</c>).
+	/// </summary>
+	public static bool TryParseName(string? name, out int epsg)
+	{
+		epsg = 0;
+		if (string.IsNullOrWhiteSpace(name)) return false;
+		var wanted = Plain(name);
+		foreach (var code in KnownCodes)
+			if (Plain(NameOf(code)!) == wanted) { epsg = code; return true; }
+		return false;
+
+		static string Plain(string text) =>
+			string.Concat(Array.FindAll(text.ToLowerInvariant().ToCharArray(), char.IsLetterOrDigit)).Replace("1989", "89").Replace("1984", "84");
+	}
+
+	static readonly int[] KnownCodes = [31254, 31255, 31256, 31257, 31258, 31259, 25832, 25833, 32632, 32633];
+
+	/// <summary>
+	/// Converts a position between two known systems. The height is only the point's place on the
+	/// ellipsoid here and is not converted: height systems differ by an offset no formula knows.
+	/// </summary>
+	/// <remarks>Between two datums this is as good as the datum shift, about a metre and a half;
+	/// between two systems on the same datum it is exact.</remarks>
+	public static bool TryConvert(int from, int to, double easting, double northing, double height, out double e, out double n)
+	{
+		(e, n) = (easting, northing);
+		if (from == to) return true;
+		return TryToWgs84(from, easting, northing, height, out var lat, out var lon) && TryFromWgs84(to, lat, lon, height, out e, out n);
+	}
+
+	/// <summary>Whether two names stand for different systems that <see cref="TryConvert"/> can convert between.</summary>
+	public static bool Differ(string? from, string? to, out int fromEpsg, out int toEpsg)
+	{
+		toEpsg = 0;
+		return TryParseEpsg(from, out fromEpsg) & TryParseEpsg(to, out toEpsg) && fromEpsg != toEpsg && IsKnown(fromEpsg) && IsKnown(toEpsg);
+	}
+
+	/// <summary>
 	/// Converts projected easting and northing to WGS84 latitude and longitude in degrees.
 	/// Returns false for a system that is not in the table.
 	/// </summary>

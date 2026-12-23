@@ -1,3 +1,5 @@
+import type { FieldModelFrame } from "./FieldModel";
+
 /**
  * A run the server has kept, and the small amount of arithmetic needed to describe one.
  *
@@ -47,6 +49,8 @@ export interface IStoredRun {
     buildings?: number;
     environmentLayers?: number;
     hasEnvironment?: boolean;
+    fieldModelHash?: string | null;
+    fieldModelFrame?: FieldModelFrame | null;
 }
 
 /** Everything a run occupies. `bytesOnDisk` alone is the frames and reads low by the terrain. */

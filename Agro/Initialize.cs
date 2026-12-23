@@ -35,7 +35,7 @@ public static class Initialize
         FirstStageInit(world);
 
         var soil = terrainOverride?.Faces?.Count > 0
-			? new SoilFormationsList(world, terrainOverride, 1f, settings.FieldItemRegex, settings.FieldItemRegexMaterial ?? false, world.FieldResolution, false)
+			? new SoilFormationsList(world, terrainOverride, (settings.FieldModelFrame ?? FieldModelFrame.Default).Scale, settings.FieldItemRegex, settings.FieldItemRegexMaterial ?? false, world.FieldResolution, false)
 			: DefaultSoil(world);
 
         return SecondStageInit(settings, world, soil, environment);
@@ -80,7 +80,8 @@ public static class Initialize
 			if (environment != null && !string.IsNullOrEmpty(layer.Hash))
 				foreach (var candidate in environment)
 					if (string.Equals(candidate.Hash, layer.Hash, StringComparison.OrdinalIgnoreCase)
-						&& (EnvironmentFormats.CategoryOfKind(layer.Kind) is not { } category || category == candidate.Category))
+						&& (EnvironmentFormats.CategoryOfKind(layer.Kind) is not { } category || category == candidate.Category)
+						&& candidate.Variant == EnvironmentDataset.VariantOf(layer.Placement, layer.Cutout))
 					{
 						dataset = candidate;
 						break;
@@ -89,6 +90,9 @@ public static class Initialize
 				throw new InvalidOperationException(
 					$"The environment dataset '{layer.Name ?? layer.Kind ?? "unnamed"}' ({Short(layer.Hash)}) is not available. " +
 					"Load the file again before running this scenario.");
+
+			if (dataset.Report is { Drawn: false })
+				throw new InvalidOperationException($"'{layer.Name ?? dataset.Name}' has too many triangles to be simulated. Switch it off for the simulation.");
 
 			origin ??= new GeoReferenceRequest { Crs = dataset.Crs, OriginE = dataset.AnchorE, OriginN = dataset.AnchorN, OriginH = dataset.AnchorH };
 			foreach (var obstacle in dataset.BuildObstacles(origin, layer.Excluded))

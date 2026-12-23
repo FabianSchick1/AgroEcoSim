@@ -9,6 +9,11 @@ public sealed class FacadeShape
 	public double MinX { get; set; }
 	public double MaxX { get; set; }
 	public double PlaneZ { get; set; }
+	/// <summary>The rest of the model's box, needed only for <see cref="FacadeAlignmentResult.Cutout"/>.</summary>
+	public double? MinY { get; set; }
+	public double? MaxY { get; set; }
+	public double? MinZ { get; set; }
+	public double? MaxZ { get; set; }
 }
 
 public sealed class FacadeAlignmentBuildings
@@ -20,6 +25,10 @@ public sealed class FacadeAlignmentBuildings
 public sealed class FacadeAlignmentRequest
 {
 	public string[]? Hashes { get; set; }
+	/// <summary>Terrain layers, for the height of the street at the wall. Optional.</summary>
+	public string[]? Terrain { get; set; }
+	/// <summary>The part of the terrain that is loaded.</summary>
+	public double[]? Extent { get; set; }
 	public FacadeShape? Facade { get; set; }
 	public double? Latitude { get; set; }
 	public double? Longitude { get; set; }
@@ -38,7 +47,25 @@ public sealed class FacadeAlignmentResult
 	public double GapStart { get; set; }
 	public double GapEnd { get; set; }
 	public double PlaneDeviation { get; set; }
+	/// <summary>Lowest point of the wall in the city model.</summary>
 	public double GroundHeight { get; set; }
+	/// <summary>Terrain in front of the wall, which is used for the height when it is loaded.</summary>
+	public double? TerrainHeight { get; set; }
+	/// <summary>How far the two and the terrain along the wall disagree, metres. Null without terrain.</summary>
+	public double? HeightUncertainty { get; set; }
+	/// <summary>Standard error of <see cref="WallFacing"/>, degrees: a real front is not one plane.</summary>
+	public double FacingUncertainty { get; set; }
+	/// <summary>What that error amounts to for a building 300 m away, metres.</summary>
+	public double OffsetAt300 { get; set; }
+	/// <summary>Median height of the wall's top above the street over the model's width.</summary>
+	public double WallTop { get; set; }
+	/// <summary>Length of the piece of wall the model most likely depicts, between building ends and steps in the roof
+	/// line. Null when no such piece has about the model's width.</summary>
+	public double? TargetWidth { get; set; }
+	/// <summary>The model's size would have to change by this factor to fill it.</summary>
+	public double? SizeFactor { get; set; }
+	/// <summary>The space the model fills, to be taken out of the city model.</summary>
+	public LayerCutout? Cutout { get; set; }
 	public double? HintDistance { get; set; }
 	public double? HintAlong { get; set; }
 	public double? FacingError { get; set; }
@@ -52,6 +79,12 @@ public static class FacadeAlignment
 	const double AngleTolerance = 4.0;
 	const double PlaneTolerance = 0.75;
 	const double RunGap = 0.5;
+	/// <summary>A change of the wall's top that marks the end of a house or of a part of it, metres.</summary>
+	const double RoofStep = 0.3;
+	/// <summary>Largest correction of the model's size. Beyond it the model shows something else.</summary>
+	public const double MinSizeFactor = 0.8, MaxSizeFactor = 1.25;
+	/// <summary>How far the city model's wall is searched behind and in front of the facade model, metres.</summary>
+	const double CutBehind = 0.5, CutInFront = 0.5;
 
 	readonly struct Wall(int dataset, int item, int first, double ce, double cn, double ne, double nn, double area)
 	{
@@ -66,7 +99,7 @@ public static class FacadeAlignment
 		public double Length => End - Start;
 	}
 
-	public static FacadeAlignmentResult Align(IReadOnlyList<EnvironmentDataset> datasets, FacadeAlignmentRequest request)
+	public static FacadeAlignmentResult Align(IReadOnlyList<EnvironmentDataset> datasets, FacadeAlignmentRequest request, GroundModel? terrain = null)
 	{
 		var facade = request.Facade ?? throw new InvalidDataException("The request does not describe the facade model.");
 		var width = facade.MaxX - facade.MinX;
@@ -170,6 +203,11 @@ public static class FacadeAlignment
 		foreach (var (key, area) in areas)
 			if (area > ownerArea) { ownerArea = area; owner = key; }
 
+		var facingUncertainty = FacingError(datasets, walls, span, ue, un, s0, width);
+		var (wallTop, target) = Target(datasets, walls, bestRun, ue, un, s0, width);
+		var (street, streetSpread) = Street(terrain, ue, un, bestE, bestN, bestD, s0, width);
+		var height = street ?? ground;
+
 		var along = s0 - facade.MinX;
 		var originE = ue * along + bestE * bestD - bestE * facade.PlaneZ;
 		var originN = un * along + bestN * bestD - bestN * facade.PlaneZ;
@@ -182,7 +220,7 @@ public static class FacadeAlignment
 				Crs = crs,
 				OriginE = Math.Round(originE, 3),
 				OriginN = Math.Round(originN, 3),
-				OriginH = Math.Round(ground, 3),
+				OriginH = Math.Round(height, 3),
 				Rotation = Math.Round((wallFacing + 180.0) % 360.0, 3),
 			},
 			LayerHash = datasets[owner.Item1].Hash,
@@ -194,19 +232,140 @@ public static class FacadeAlignment
 			GapEnd = Math.Round(end - (s0 + width), 2),
 			PlaneDeviation = Math.Round(total > 0 ? Math.Sqrt(deviation / total) : 0.0, 3),
 			GroundHeight = Math.Round(ground, 3),
+			TerrainHeight = street.HasValue ? Math.Round(street.Value, 3) : null,
+			HeightUncertainty = street.HasValue ? Math.Round(Math.Max(streetSpread, Math.Abs(street.Value - ground)), 2) : null,
+			FacingUncertainty = Math.Round(facingUncertainty, 2),
+			OffsetAt300 = Math.Round(300.0 * Math.Sin(facingUncertainty * Math.PI / 180.0), 2),
+			WallTop = Math.Round(wallTop - height, 2),
+			TargetWidth = target.HasValue ? Math.Round(target.Value, 2) : null,
+			SizeFactor = target.HasValue ? Math.Round(target.Value / width, 4) : null,
 		};
+		if (facade.MinY < facade.MaxY && facade.MinZ < facade.MaxZ)
+		{
+			double back = Math.Min(facade.MinZ.Value, facade.PlaneZ - CutBehind), front = facade.MaxZ.Value + CutInFront;
+			double x = 0.5 * (facade.MinX + facade.MaxX), z = 0.5 * (back + front);
+			result.Cutout = new LayerCutout
+			{
+				E = Math.Round(originE + ue * x + bestE * z, 3), N = Math.Round(originN + un * x + bestN * z, 3), Bearing = Math.Round(wallFacing, 3),
+				Width = Math.Round(width, 3), Depth = Math.Round(front - back, 3),
+				Bottom = Math.Round(height + facade.MinY.Value, 3), Top = Math.Round(height + facade.MaxY.Value, 3),
+			};
+		}
 		if (hasHint)
 		{
 			result.HintDistance = Math.Round(hintE * bestE + hintN * bestN - bestD, 2);
 			result.HintAlong = Math.Round(facade.MinX + hintE * ue + hintN * un - s0, 2);
 		}
 		if (facing.HasValue) result.FacingError = Math.Round(AngleDifference(wallFacing, facing.Value), 2);
-		if (epsg != 0 && GeoProjection.TryToWgs84(epsg, originE, originN, ground, out var lat, out var lon))
+		if (epsg != 0 && GeoProjection.TryToWgs84(epsg, originE, originN, height, out var lat, out var lon))
 		{
 			result.Latitude = Math.Round(lat, 8);
 			result.Longitude = Math.Round(lon, 8);
 		}
 		return result;
+	}
+
+	/// <summary>
+	/// How far the wall's direction can be trusted, degrees: what leaving out a fifth of the wall at a time changes, and
+	/// how far the direction the surfaces face differs from the line they stand on.
+	/// </summary>
+	static double FacingError(IReadOnlyList<EnvironmentDataset> datasets, List<Wall> walls, List<int> span, double ue, double un, double start, double width)
+	{
+		const int Parts = 5;
+		//sums per part: weighted normal, and the moments of a line through the offsets
+		var sums = new double[Parts + 1, 7];
+		foreach (var w in span)
+		{
+			var wall = walls[w];
+			Extent(datasets, wall, ue, un, out var a, out var b);
+			double low = Math.Max(a, start), high = Math.Min(b, start + width);
+			if (high <= low || b <= a) continue;
+			var area = wall.Area * (high - low) / (b - a);
+			double centre = 0.5 * (low + high) - start, off = wall.CE * un - wall.CN * ue;
+			var turn = Math.Atan2(wall.NE * ue + wall.NN * un, wall.NE * un - wall.NN * ue);
+			//the triangle's centroid stands for its offset, at its own place along the wall
+			var at = wall.CE * ue + wall.CN * un - start;
+			var part = Math.Clamp((int)(Parts * centre / width), 0, Parts - 1);
+			double[] values = [area, area * turn, area * at, area * off, area * at * at, area * at * off, 0];
+			for (int k = 0; k < values.Length; ++k) { sums[part, k] += values[k]; sums[Parts, k] += values[k]; }
+		}
+		double total = sums[Parts, 0];
+		if (!(total > 0)) return 0;
+		var mean = sums[Parts, 1] / total;
+
+		double variance = 0;
+		int used = 0;
+		for (int i = 0; i < Parts; ++i)
+		{
+			var rest = total - sums[i, 0];
+			if (sums[i, 0] <= 0 || rest <= 0) continue;
+			var change = (sums[Parts, 1] - sums[i, 1]) / rest - mean;
+			variance += change * change;
+			++used;
+		}
+		if (used > 1) variance *= (used - 1.0) / used;
+
+		//offsets that grow along the wall mean it is turned the other way than its normals say
+		var spread = sums[Parts, 4] / total - Math.Pow(sums[Parts, 2] / total, 2);
+		var slope = spread > 0.01 ? (sums[Parts, 5] / total - sums[Parts, 2] * sums[Parts, 3] / (total * total)) / spread : 0.0;
+		var differs = Math.Atan(slope) + mean;
+		return Math.Sqrt(variance + differs * differs) * 180.0 / Math.PI;
+	}
+
+	/// <summary>
+	/// The height of the wall's top over the model's width, and the length of the piece of wall the model most likely
+	/// shows: pieces end where the building ends or the roof line steps.
+	/// </summary>
+	static (double Top, double? Width) Target(IReadOnlyList<EnvironmentDataset> datasets, List<Wall> walls, Run run, double ue, double un, double start, double width)
+	{
+		const double Step = 0.1;
+		var tops = new double[(int)Math.Ceiling((run.End - run.Start) / Step) + 1];
+		Array.Fill(tops, double.MinValue);
+		foreach (var w in run.Members)
+		{
+			var ds = datasets[walls[w].Dataset];
+			var top = double.MinValue;
+			for (int k = 0; k < 3; ++k) top = Math.Max(top, ds.Positions[3 * ds.Indices[walls[w].First + k] + 2]);
+			Extent(datasets, walls[w], ue, un, out var a, out var b);
+			for (int i = Math.Max(0, (int)Math.Ceiling((a - run.Start) / Step)); i < tops.Length && run.Start + i * Step <= b; ++i)
+				tops[i] = Math.Max(tops[i], top);
+		}
+
+		var breaks = new List<double> { run.Start };
+		var under = new List<double>();
+		for (int i = 0; i < tops.Length; ++i)
+		{
+			var at = run.Start + i * Step;
+			if (i > 0 && Math.Abs(tops[i] - tops[i - 1]) > RoofStep) breaks.Add(at - 0.5 * Step);
+			if (at >= start && at <= start + width && tops[i] > double.MinValue) under.Add(tops[i]);
+		}
+		breaks.Add(run.End);
+		under.Sort();
+
+		double? best = null;
+		var off = double.MaxValue;
+		foreach (var a in breaks)
+			foreach (var b in breaks)
+			{
+				if (b - a < MinSizeFactor * width || b - a > MaxSizeFactor * width) continue;
+				var distance = Math.Abs(a - start) + Math.Abs(b - start - width);
+				if (distance < off) { off = distance; best = b - a; }
+			}
+		return (under.Count > 0 ? under[under.Count / 2] : 0.0, off <= (MaxSizeFactor - 1.0) * width ? best : null);
+	}
+
+	/// <summary>Median height of the terrain just in front of the wall, and half of what it varies along it.</summary>
+	static (double? Height, double Spread) Street(GroundModel? terrain, double ue, double un, double ne, double nn, double d, double start, double width)
+	{
+		if (terrain is not { HasTerrain: true }) return (null, 0);
+		const double InFront = 0.5;
+		var heights = new List<double>();
+		for (double s = start; s <= start + width; s += 0.5)
+			if (terrain.TryTerrain(ue * s + ne * (d + InFront), un * s + nn * (d + InFront), out var h)) heights.Add(h);
+		//only a terrain that covers most of the wall says something about it
+		if (heights.Count < width) return (null, 0);
+		heights.Sort();
+		return (heights[heights.Count / 2], 0.5 * (heights[(int)(0.9 * (heights.Count - 1))] - heights[(int)(0.1 * (heights.Count - 1))]));
 	}
 
 	static List<Wall> CollectWalls(IReadOnlyList<EnvironmentDataset> datasets, Dictionary<string, HashSet<string>> marked,
@@ -292,23 +451,44 @@ public static class FacadeAlignment
 		}
 
 		var cosTolerance = Math.Cos(AngleTolerance * Math.PI / 180.0);
-		for (int i = 0; i < count; ++i)
+		//only walls that come near each other are compared
+		var cells = new Dictionary<(int, int), List<int>>();
+		for (int j = 0; j < count; ++j)
 		{
-			var wi = walls[i];
-			double ue = -wi.NN, un = wi.NE;
-			for (int j = i + 1; j < count; ++j)
+			double minE = double.MaxValue, maxE = double.MinValue, minN = double.MaxValue, maxN = double.MinValue;
+			var ds = datasets[walls[j].Dataset];
+			for (int k = 0; k < 3; ++k)
 			{
-				var wj = walls[j];
-				double de = wj.CE - wi.CE, dn = wj.CN - wi.CN;
-				var limit = reach[i] + reach[j] + RunGap + PlaneTolerance;
-				if (de * de + dn * dn > limit * limit) continue;
-				if (wi.NE * wj.NE + wi.NN * wj.NN < cosTolerance) continue;
-				if (Math.Abs(de * wi.NE + dn * wi.NN) > PlaneTolerance) continue;
-				Extent(datasets, wj, ue, un, out var a, out var b);
-				var centre = wi.CE * ue + wi.CN * un;
-				if (a > centre + reach[i] + RunGap || b < centre - reach[i] - RunGap) continue;
-				parent[Find(j)] = Find(i);
+				var v = 3 * ds.Indices[walls[j].First + k];
+				minE = Math.Min(minE, ds.Positions[v]); maxE = Math.Max(maxE, ds.Positions[v]);
+				minN = Math.Min(minN, ds.Positions[v + 1]); maxN = Math.Max(maxN, ds.Positions[v + 1]);
 			}
+			//half the largest distance at which two walls are joined; within the angle tolerance long ones drift apart
+			var margin = 0.5 * (RunGap + PlaneTolerance) + 0.14 * reach[j];
+			for (int ce = CellOf(minE - margin); ce <= CellOf(maxE + margin); ++ce)
+				for (int cn = CellOf(minN - margin); cn <= CellOf(maxN + margin); ++cn)
+				{
+					if (!cells.TryGetValue((ce, cn), out var others)) cells[(ce, cn)] = others = [];
+					foreach (var i in others)
+						if (Find(i) != Find(j) && Joined(i, j)) parent[Find(j)] = Find(i);
+					others.Add(j);
+				}
+		}
+
+		static int CellOf(double x) => (int)Math.Floor(x / 5.0);
+
+		bool Joined(int i, int j)
+		{
+			Wall wi = walls[i], wj = walls[j];
+			double ue = -wi.NN, un = wi.NE;
+			double de = wj.CE - wi.CE, dn = wj.CN - wi.CN;
+			var limit = reach[i] + reach[j] + RunGap + PlaneTolerance;
+			if (de * de + dn * dn > limit * limit) return false;
+			if (wi.NE * wj.NE + wi.NN * wj.NN < cosTolerance) return false;
+			if (Math.Abs(de * wi.NE + dn * wi.NN) > PlaneTolerance) return false;
+			Extent(datasets, wj, ue, un, out var a, out var b);
+			var centre = wi.CE * ue + wi.CN * un;
+			return a <= centre + reach[i] + RunGap && b >= centre - reach[i] - RunGap;
 		}
 
 		var byRoot = new Dictionary<int, Run>();

@@ -379,7 +379,8 @@ is placed against them.
   buildings are `Building`, one obstacle each, named `Building_<id>`. `ObstacleCategory`'s order
   is on the wire and mirrored in `ThreeFrontend/src/helpers/ObstacleCategory.ts`.
 - **Named by hash, not by connection.** `POST /Simulation/environment` parses the file, files
-  its source in the run store (`models/<sha>.env.gz`) and answers with the layer blob;
+  its source in the run store (`models/<sha>.env.gz`) and answers with the layer blob
+  (a mesh goes to `POST /Simulation/environment/mesh`, then `/environment/{hash}/place`);
   `GET /Simulation/environment/{hash}` serves it again. The request carries
   `Environment: [{ Hash, Kind, Simulate, Excluded, FacadeBuildings }]`, so a stored request
   rebuilds its run without the socket that uploaded the file. `EnvironmentBuffer` holds the
@@ -564,8 +565,109 @@ What FAV11 showed:
   model; the model's own levels (ground floor slab at 4.6 m) say Y = 0 is the street.
 - Without a reference position the marked building's longest run wins, which for 094975 is a
   91 m wall facing 338 degrees. The reference position is what pins the model.
-- The marked facade building is coplanar with the model's back wall, so its highlight covers the
-  wall panels in a face-on view. Hide the building to look at the model alone.
+- The marked facade building is coplanar with the model's back wall. Alignment therefore cuts the box
+  the model fills out of the building (`Cutout`, below); the rest of it stays in the simulation and
+  shades. Before that the whole building was excluded, and so cast no shadow at all. Measured on
+  1 June over the 1,651 trays: left whole, the building's own wall puts 161 trays below 100 Wh/m2;
+  cut, 15, against 14 with the building left out.
+- **The direction is the largest error far away.** The real front is slightly curved (239.6 to 241.0
+  degrees) and the model is flat, so the wall defines a direction to 0.23 degrees: 1.2 m at 300 m.
+  The answer reports it (`FacingUncertainty`, `OffsetAt300`), and so does the panel.
+- With terrain loaded, Y = 0 is the ground in front of the wall (18.73) and not the wall's lowest
+  vertex (18.63).
+
+### Facade units, axes and size
+
+A field model is an OBJ without units. `FieldModelFrame(Unit, Up, Fit)` says how it is read, and
+`Scale = Unit * Fit` is the one factor for trays, soil, obstacles and seeds. `FacadeFit.Read` tries
+metres, centimetres, millimetres, feet and inches with Z or Y up against the target wall, and keeps
+metres and Z up when the answer is not unique. **Plants stay in real metres**, so the size is only
+fitted to the wall when the user switches it on (`Fit`, 0.8 to 1.25). FAV11 is 37.74 m wide on a
+piece of wall of 38.52 m: a factor of 1.0208, which is a real gap and not a unit error.
+
+`POST /Simulation/terrain/{hash}` reads a stored model again with another frame. The frame travels in
+`SimulationRequest.FieldModelFrame`, in `terrain.json` and in the run record; a run without one reads
+as metres, Z up, factor 1. Seeds go through `helpers/FieldModel.fromFile` and `Seed.follow`, never
+through a conversion of their own.
+
+### Placing data that is not in the map's coordinates
+
+Everything ends up in one frame: the buildings' system (EPSG:31256, metres above Wiener Null), in
+doubles. A dataset in other coordinates carries a `LayerPlacement`:
+
+    target = PivotTarget + Scale * R * (source - PivotSource)
+
+- The pivot is the middle of the data, so an error in the rotation does not grow from a distant
+  origin. The scale is uniform.
+- The server applies it in `Build`, before the scene's origin is subtracted. The blob arrives placed;
+  the frontend transforms nothing. It is part of the request, the buffer's cache key, the session and
+  the stored run. A layer without one behaves exactly as before.
+- A placement in another system than the scene's is converted per vertex (`GeoProjection`): the grid
+  scale alone is 12 cm over 300 m.
+
+**Registration** (`Agro/Environment/Registration/`) sees only an `ISurfaceSource`: points with normals
+and an area per point. That is the seam for other kinds of data. **A point cloud reader has to supply
+points and normals and nothing else**; a raster has to supply a surface. A new file format is one
+entry in `EnvironmentFormats` (detect, read, possible categories).
+
+1. A frame file (`FrameDocument`: `matrix`, `*matrix_row_major` or `offset`; or a `.prj`) is checked
+   against the buildings. Within 15 cm at the farthest corner it is kept unchanged (`declared`):
+   survey coordinates are better than a fit to a generalised city model.
+2. Without one, every unit and up axis is tried at every heading: wall maps are correlated by FFT,
+   heights come from the roofs, the best few candidates are refined point-to-plane.
+3. Shift and heading are solved first. Tilt and scale are only freed when they move the edge clearly
+   and the surfaces agree better. A size that is a few per cent off is reported, not stretched away.
+4. The result is `declared`, `refined`, `fitted`, `unchecked` or `rejected`. Rejected layers are
+   neither drawn nor simulated. The limits are constants at the top of `LayerRegistration`.
+
+**`unchecked` is not `rejected`.** A mesh whose frame file cannot be confirmed, for example because no
+building is loaded under it, stays where the file puts it and says so.
+
+Reconstructions are off for simulation by default and are never used to align the facade. Meshes over
+`MeshSource.MaxDrawnTriangles` (1 M) keep only their surface sample: they are placed, but neither
+drawn nor simulated.
+
+`Cutout` is a box on the map (`LayerCutout`: position, bearing, width, depth, bottom, top) taken out of
+a layer, triangles clipped at its faces. `Objects` limits it to some objects: the facade building in
+the city model, everything in a reconstruction. Moving the scene by hand moves the box along.
+
+### For the renderer of full-resolution reconstructions
+
+- `GET /Simulation/environment/{hash}/source` returns the file as it was uploaded.
+- `sourceToScene(placement, origin)` in `helpers/EnvironmentLayer.ts` gives `{ pivot, matrix }`.
+  Subtract the pivot in doubles, then use the column-major matrix; floats stay precise that way.
+- `cutoutInScene(cutout, origin)` gives the box to leave out, as centre, half extents and `rotationY`.
+- glTF positions are after the node transforms, as a glTF loader delivers them.
+- `sourceToScene` is undefined when the placement is in another system than the scene: no single
+  matrix is exact there. The Vienna reconstructions are in the scene's system.
+- `layer.isUndrawn` marks the layers that are waiting for it.
+
+### Files are loaded once
+
+Uploads are kept in the run store with a name (`GET /Simulation/datasets`) and are not collected after
+six hours like an upload nobody used. They go when they are taken off the list, or oldest first when
+`AGRO_RunStoreModelBytes` is exceeded; a file that a run needs is never deleted. The browser remembers
+its layers, placements, site and facade in `localStorage['agro.workspace']` and restores them after a
+reload, unless a run is being recovered.
+
+What these data showed:
+
+- **Declared coordinates are good.** The city scan (`E2500_N339500`, 23 M triangles, Draco) lies 5 cm
+  and 0.004 degrees from the CityGML over 500 m.
+- **With its frame file hidden it is found again to within 7 cm** at the far corners, in 2 to 17 s;
+  tilted by half a degree or 0.4 % too large, to within 12 cm. Pieces of 250 and 150 m are found to within
+  15 cm, pieces of 100 m are accepted in 8 of 20 places, and 80 m and less are refused: they need a frame file.
+- **Each building of the city model behaves as if it were 15 cm off on its own.** The spread between parts of a source
+  does not show that when the source is only one or two buildings wide: 60 and 80 m pieces were accepted while
+  0.4 to 0.8 m off, with an expected error of 0.14 m. `SurfaceFit.BuildingError` adds it. Calibrated on
+  250 pieces of 30 to 250 m, expected and real errors are now equally large (ratio 0.96), and no accepted
+  piece is more than 15 cm off. Do not lower it without repeating that measurement.
+- **A small mesh with a frame file is kept where the file puts it.** It can confirm the place (`declared`) or fail
+  to (`unchecked`), but it is never moved on the word of one or two buildings.
+- **A NuGet Draco decoder failed on that file**, so `DracoDecoder` is our own. It reads positions and
+  edgebreaker connectivity, which is what exporters write; sequential connectivity is refused with a message.
+- **Every limit has to be written so that NaN fails it.** `NaN > limit` is false, so a fit that could
+  not be computed would have been accepted. Numbers that cannot be computed are null.
 
 ### Regression scenarios
 
@@ -585,6 +687,16 @@ What FAV11 showed:
 | Geranium, 100 days from 1 June, 4 h, render mode 3, one 13 m tree 5 m south / north / 400 m away | Trees shade | 0.77 / 1.00 / 1.00 of the open field |
 | 16 plants and 3 trees, parallel against sequential tick | Reproducibility | Identical frames |
 | `tools/visual/environmentlayers.mjs` (serve `tile79.gml`, `tile80.gml`, `trees.json`, `terrain.dxf`, `fmzk.zip`, `facade.obj`, `site.json`) | Trees, terrain, roads in the viewport | One FMZK drop gives roads and surfaces, coloured, not simulated; Trees refused before buildings; trees move onto the terrain when it arrives (bases on the TIN within 1 cm); category `show` off removes, on is identical; terrain not simulated by default; picking hits a tree; a stored run reopens with all layers |
+| City scan with its `frame.json`, both tiles loaded | Declared frames are kept | `declared`, about 5 to 8 cm deviation, edge error under 0.1 m |
+| Same scan without the frame file; turned, shifted, in cm, mm and feet, Y or Z up | Fit without coordinates | Within 0.15 m of the declared place at every corner |
+| Pieces of 100, 150 and 250 m of the scan without the frame file | The expected error is honest | Every accepted piece within 0.15 m; pieces of 45 to 80 m with a frame file 1 m off stay put as `unchecked` |
+| A mirrored copy, a copy 7 % too large, the facade OBJ, tiles from elsewhere, pieces of 30, 60 and 80 m at 20 places each | Poor fits | `rejected`, with a reason |
+| The same small mesh as GLB, OBJ, PLY and STL | Readers | Same geometry |
+| FAV11 OBJ as written, in mm and cm, and Y up | Facade units | Same scene; at `Fit` 1.02 every seed keeps its place in its tray |
+| Tile 105079 with the FAV11 cut-out | No second wall | No triangle of 094975 inside the box; about 296 m2 removed for a model of 290 m2 |
+| Same scene, no plants, 1 June, light on the trays with the building left out, whole and cut | The cut-out frees the facade | Trays below 100 Wh/m2: 14, 161 and 15; mean 1,966, 1,911 and 1,964 Wh/m2 |
+| A layer without `Placement` and `Cutout` | Nothing changed | Blobs and frames byte-identical to before |
+| `tools/visual/reconstruction.mjs` (also serve `mesh.glb`, `frame.json`, `fav11_seeds_P001.json`; all optional) | Meshes, facade size, reload, rerun | A copy of the buildings in cm is found, a mirrored one refused; the facade is cut out, fitted and back; a reload gives the same picture; a fork gives the same frames |
 | Layer placed with a rotation, `tests/environmentLayer.test.ts` | Frontend and server agree | Every vertex through the model matrix equals `toScene`; rotation 0 gives the identity; picking a rotated layer finds the object |
 
 ## Useful code map

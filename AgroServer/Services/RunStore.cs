@@ -24,6 +24,7 @@ namespace AgroServer.Services;
 ///
 ///     &lt;root&gt;/index.litedb                    run metadata, nothing large
 ///     &lt;root&gt;/models/&lt;sha256&gt;.obj.gz          field model sources, SHARED between runs
+///     &lt;root&gt;/models/&lt;sha256&gt;.json            what the user called it: the dataset library
 ///     &lt;root&gt;/runs/&lt;runId&gt;/request.json        so a resumed run can rebuild itself
 ///     &lt;root&gt;/runs/&lt;runId&gt;/index.bin           8 bytes per frame, appended
 ///     &lt;root&gt;/runs/&lt;runId&gt;/terrain.bin.gz      the serialized soil, so a stored run can be VIEWED
@@ -157,6 +158,22 @@ public interface IRunStore
     /// </summary>
     bool StoreEnvironmentSource(string hash, byte[] source);
 
+    /// <summary>
+    /// Puts a stored source into the dataset library, so it can be opened again without its file. A second call for the
+    /// same source updates its entry; a null frame keeps the one it has.
+    /// </summary>
+    void Shelve(string? hash, string kind, string name, long size, string? frame = null);
+
+    /// <summary>Everything in the library, most recently used first.</summary>
+    IReadOnlyList<Models.StoredDataset> Library();
+
+    /// <summary>One library entry, or null.</summary>
+    Models.StoredDataset? Shelved(string? hash);
+
+    /// <summary>Takes a source out of the library. Runs that use it keep it; otherwise it is collected like an upload
+    /// nobody used.</summary>
+    bool Unshelve(string hash);
+
     /// <summary>The source behind an environment hash, for rebuilding a stored run's surroundings.</summary>
     bool TryReadEnvironmentSource(string hash, out byte[] source);
 
@@ -238,6 +255,7 @@ public sealed class RunSpec
 
     public string? FieldModelName { get; init; }
     public string? FieldModelHash { get; init; }
+    public FieldModelFrame? FieldModelFrame { get; init; }
     public string? FieldItemRegex { get; init; }
     public bool FieldItemRegexMaterial { get; init; }
     public float FieldResolution { get; init; }
@@ -313,6 +331,18 @@ public class RunRecord
     /// <summary>Content hash of the OBJ under &lt;root&gt;/models. Null when the run used the
     /// default box field, or when it predates field models being stored.</summary>
     public string? FieldModelHash { get; set; }
+    /// <summary>The parts of <see cref="FieldModelFrame"/> as the database stores them. 0 and null in
+    /// a run from before they were recorded.</summary>
+    public double FieldModelUnit { get; set; }
+    public double FieldModelFit { get; set; }
+    public string? FieldModelUp { get; set; }
+    /// <summary>Unit, axes and size the field model was read with; metres with Z up unless recorded.</summary>
+    [LiteDB.BsonIgnore]
+    public FieldModelFrame FieldModelFrame
+    {
+        get => new(FieldModelUnit > 0 ? FieldModelUnit : 1.0, FieldModelUp == nameof(UpAxis.Y) ? UpAxis.Y : UpAxis.Z, FieldModelFit > 0 ? FieldModelFit : 1.0);
+        set { FieldModelUnit = value.Unit; FieldModelUp = value.Up.ToString(); FieldModelFit = value.Fit; }
+    }
     public string? FieldItemRegex { get; set; }
     public bool FieldItemRegexMaterial { get; set; }
     public float FieldResolution { get; set; }
@@ -727,6 +757,7 @@ public class RunStore : IRunStore, IDisposable
                     run.FieldItemRegex = meta.Regex ?? run.FieldItemRegex;
                     run.FieldItemRegexMaterial = meta.RegexForMaterials;
                     run.FieldResolution = meta.Resolution;
+                    if (meta.Frame != null) run.FieldModelFrame = meta.Frame;
                 }
             }
 
@@ -781,7 +812,7 @@ public class RunStore : IRunStore, IDisposable
         {
             File.WriteAllBytes(TerrainMetaPath(runId), System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
                 new Models.StoredTerrainMeta(spec.FieldModelHash, spec.FieldModelName, spec.FieldItemRegex,
-                                             spec.FieldItemRegexMaterial, spec.FieldResolution),
+                                             spec.FieldItemRegexMaterial, spec.FieldResolution, spec.FieldModelFrame),
                 Models.AppJsonSerializerContext.Default.StoredTerrainMeta));
         }
         catch (Exception e) { Console.Error.WriteLine($"RunStore: could not record the terrain of {runId}: {e.Message}"); }
@@ -828,6 +859,7 @@ public class RunStore : IRunStore, IDisposable
                 Species = spec.Species,
                 FieldModelName = spec.FieldModelName,
                 FieldModelHash = spec.FieldModelHash,
+                FieldModelFrame = spec.FieldModelFrame ?? FieldModelFrame.Default,
                 FieldItemRegex = spec.FieldItemRegex,
                 FieldItemRegexMaterial = spec.FieldItemRegexMaterial,
                 FieldResolution = spec.FieldResolution,
@@ -1418,6 +1450,95 @@ public class RunStore : IRunStore, IDisposable
         }
     }
 
+    string ShelfPath(string hash) => Path.Combine(ModelsDir, hash + ".json");
+
+    /// <remarks>Entries are files beside the sources and not rows of the database, so that a store whose database is lost
+    /// or that is copied between machines keeps its library.</remarks>
+    public void Shelve(string? hash, string kind, string name, long size, string? frame = null)
+    {
+        if (Disabled || string.IsNullOrEmpty(hash) || !IsSafeId(hash)) return;
+        try
+        {
+            lock (MetadataLock)
+            {
+                if (SourcePath(hash) == null) return;
+                var known = ReadShelf(hash);
+                var entry = new Models.StoredDataset(hash, kind, string.IsNullOrWhiteSpace(name) ? kind : name, size,
+                    known?.Added ?? DateTime.UtcNow, DateTime.UtcNow, frame ?? known?.Frame, false);
+                var temp = $"{ShelfPath(hash)}.{Guid.NewGuid():N}.tmp";
+                File.WriteAllBytes(temp, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(entry, Models.AppJsonSerializerContext.Default.StoredDataset));
+                File.Move(temp, ShelfPath(hash), overwrite: true);
+            }
+        }
+        catch (Exception e) { Console.Error.WriteLine($"RunStore: could not add {hash[..Math.Min(12, hash.Length)]} to the library: {e.Message}"); }
+    }
+
+    public IReadOnlyList<Models.StoredDataset> Library()
+    {
+        var result = new List<Models.StoredDataset>();
+        if (Disabled || !Directory.Exists(ModelsDir)) return result;
+        try
+        {
+            var used = ReferencedModels(Runs.FindAll());
+            foreach (var file in Directory.EnumerateFiles(ModelsDir, "*.json"))
+                if (Shelved(Path.GetFileNameWithoutExtension(file)) is { } entry)
+                    result.Add(entry with { InUse = used.Contains(entry.Hash) });
+        }
+        catch (Exception e) { Console.Error.WriteLine($"RunStore: could not list the library: {e.Message}"); }
+        result.Sort((a, b) => b.Used.CompareTo(a.Used));
+        return result;
+    }
+
+    public Models.StoredDataset? Shelved(string? hash)
+    {
+        if (Disabled || string.IsNullOrEmpty(hash) || !IsSafeId(hash) || SourcePath(hash) is not { } source) return null;
+        var entry = ReadShelf(hash);
+        return entry == null ? null : entry with { Hash = hash, Used = File.GetLastWriteTimeUtc(source) };
+    }
+
+    public bool Unshelve(string hash)
+    {
+        if (Disabled || !IsSafeId(hash)) return false;
+        lock (MetadataLock)
+        {
+            if (!File.Exists(ShelfPath(hash))) return false;
+            File.Delete(ShelfPath(hash));
+            return true;
+        }
+    }
+
+    Models.StoredDataset? ReadShelf(string hash)
+    {
+        try
+        {
+            var path = ShelfPath(hash);
+            return File.Exists(path)
+                ? System.Text.Json.JsonSerializer.Deserialize(File.ReadAllBytes(path), Models.AppJsonSerializerContext.Default.StoredDataset)
+                : null;
+        }
+        catch (Exception e) when (e is IOException or System.Text.Json.JsonException or UnauthorizedAccessException) { return null; }
+    }
+
+    /// <summary>Where the source behind a hash is, whichever kind it is; null when it is not stored.</summary>
+    string? SourcePath(string hash) =>
+        File.Exists(EnvironmentPath(hash)) ? EnvironmentPath(hash) : File.Exists(ModelPath(hash)) ? ModelPath(hash) : null;
+
+    /// <summary>Hashes of every source some run was built from.</summary>
+    static HashSet<string> ReferencedModels(IEnumerable<RunRecord> runs)
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var run in runs)
+        {
+            if (!string.IsNullOrEmpty(run.FieldModelHash)) result.Add(run.FieldModelHash);
+            //Environment datasets live in the same directory and are protected the same way: a
+            //run that names one by hash holds it. Leaving these out would have the first sweep
+            //delete the buildings of every stored run that has them.
+            foreach (var hash in run.EnvironmentHashes ?? [])
+                if (!string.IsNullOrEmpty(hash)) result.Add(hash);
+        }
+        return result;
+    }
+
     public bool HasEnvironmentSource(string? hash) =>
         !Disabled && !string.IsNullOrEmpty(hash) && IsSafeId(hash) && File.Exists(EnvironmentPath(hash));
 
@@ -1446,7 +1567,7 @@ public class RunStore : IRunStore, IDisposable
 
             var temp = $"{path}.{Guid.NewGuid():N}.tmp";
             using (var output = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
-            using (var gz = new GZipStream(output, CompressionLevel.Optimal))
+            using (var gz = new GZipStream(output, IsPacked(source) ? CompressionLevel.NoCompression : CompressionLevel.Optimal))
                 gz.Write(source, 0, source.Length);
             lock (MetadataLock) File.Move(temp, path, overwrite: true);
 
@@ -1459,6 +1580,10 @@ public class RunStore : IRunStore, IDisposable
             return false;
         }
     }
+
+    /// <summary>ZIP and GLB files are mostly compressed already; packing a hundred megabytes again only takes time.</summary>
+    static bool IsPacked(byte[] source) =>
+        source.AsSpan().StartsWith("PK"u8) || source.AsSpan().StartsWith("glTF"u8) && source.AsSpan(0, Math.Min(source.Length, 1 << 16)).IndexOf("KHR_draco_mesh_compression"u8) >= 0;
 
     public bool TryReadEnvironmentSource(string hash, out byte[] source)
     {
@@ -1702,7 +1827,7 @@ public class RunStore : IRunStore, IDisposable
     /// <summary>
     /// Deletes field models no surviving run refers to, and keeps the model store inside its cap.
     ///
-    /// Two stages, because "unreferenced" and "over budget" are different problems:
+    /// Three stages, because "unreferenced" and "over budget" are different problems:
     ///
     ///   A. An unreferenced model older than <see cref="ModelGrace"/> is simply dead. It is stored
     ///      at UPLOAD, before any run refers to it, which is what the grace is for - collecting
@@ -1711,6 +1836,8 @@ public class RunStore : IRunStore, IDisposable
     ///      regardless of age - but never one touched within <see cref="ModelMinGrace"/>, which
     ///      must stay above the upload buffer's own five-minute lifetime: a model whose buffer
     ///      entry is still live is definitely about to be used.
+    ///
+    ///   C. Still over it, library entries go, least recently used first.
     ///
     /// A REFERENCED model is never deleted, at any size. It is the only copy of the OBJ that makes
     /// its run re-runnable and drawable, so deleting it silently turns a listed capability into a
@@ -1746,20 +1873,11 @@ public class RunStore : IRunStore, IDisposable
                 Console.WriteLine($"RunStore: {unaccounted} run(s) name a field model without recording which one. " +
                                   $"They cannot use a stored model and do not hold one back; collecting anyway.");
 
-            var referenced = all
-                .Select(x => x.FieldModelHash)
-                .Where(x => !string.IsNullOrEmpty(x))
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            //Environment datasets live in the same directory and are protected the same way: a
-            //run that names one by hash holds it. Leaving these out would have the first sweep
-            //delete the buildings of every stored run that has them.
-            foreach (var run in all)
-                if (run.EnvironmentHashes != null)
-                    foreach (var hash in run.EnvironmentHashes)
-                        if (!string.IsNullOrEmpty(hash)) referenced.Add(hash);
+            var referenced = ReferencedModels(all);
 
             var now = DateTime.UtcNow;
             var loose = new List<(string Path, string Hash, long Size, DateTime Touched)>();
+            var shelved = new List<(string Path, string Hash, long Size, DateTime Touched)>();
             long referencedBytes = 0;
             //Every kind of stored source: field models (.obj.gz) and environment datasets
             //(.env.gz). The hash is the name up to its first dot.
@@ -1771,7 +1889,7 @@ public class RunStore : IRunStore, IDisposable
                 hash = hash[..dot];
                 var info = new FileInfo(file);
                 if (referenced.Contains(hash)) { referencedBytes += info.Length; continue; }
-                loose.Add((file, hash, info.Length, info.LastWriteTimeUtc));
+                (File.Exists(ShelfPath(hash)) ? shelved : loose).Add((file, hash, info.Length, info.LastWriteTimeUtc));
             }
 
             //Stage A: dead and past the grace.
@@ -1786,7 +1904,7 @@ public class RunStore : IRunStore, IDisposable
 
             //Stage B: still over the cap, so the youngest dead models go too - oldest touched
             //first, and never one young enough to be an upload in progress.
-            var total = referencedBytes + survivors.Sum(x => x.Size);
+            var total = referencedBytes + survivors.Sum(x => x.Size) + shelved.Sum(x => x.Size);
             if (total <= ModelRetentionBytes) return;
 
             var floor = now - ModelMinGrace;
@@ -1794,6 +1912,15 @@ public class RunStore : IRunStore, IDisposable
             {
                 if (total <= ModelRetentionBytes || Stopping) break;
                 if (TryDeleteModel(model.Path, model.Hash, model.Size, "over the model budget")) total -= model.Size;
+            }
+            //Stage C: the library itself, least recently used first. Its files are kept for convenience, not because a run
+            //needs them, and the user can load them again.
+            foreach (var model in shelved.Where(x => x.Touched <= floor).OrderBy(x => x.Touched))
+            {
+                if (total <= ModelRetentionBytes || Stopping) break;
+                if (!TryDeleteModel(model.Path, model.Hash, model.Size, "over the model budget, oldest in the library")) continue;
+                total -= model.Size;
+                Unshelve(model.Hash);
             }
 
             if (total > ModelRetentionBytes)

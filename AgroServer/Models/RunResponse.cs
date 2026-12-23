@@ -1,3 +1,5 @@
+using Agro;
+
 namespace AgroServer.Models;
 
 // Named wire types let the JSON source generator cover the stored-run endpoints.
@@ -57,7 +59,11 @@ public sealed record RunResponse(
     int EnvironmentLayers = 0,
     /// <summary>Whether every one of them is still held, so the run can be drawn with its
     /// surroundings and re-run without loading the files again.</summary>
-    bool HasEnvironment = false);
+    bool HasEnvironment = false,
+    /// <summary>The field model's source in the store, and how it was read. A tab that opened this run can align or
+    /// resize the facade with it.</summary>
+    string? FieldModelHash = null,
+    FieldModelFrame? FieldModelFrame = null);
 
 /// <summary>What a refused delete tells the user. A 409 with no body reads as a bug.</summary>
 public sealed record RunDeleteResponse(bool Deleted, string Reason);
@@ -71,5 +77,7 @@ public sealed record RunDeleteResponse(bool Deleted, string Reason);
 /// which is not the same thing. So the values that actually produced this run are written down
 /// where the run is, and a store whose database is lost can recover them with the frames.
 /// </summary>
+/// <param name="Frame">Unit, axes and size the model was read with. Null in a run stored before they
+/// could differ, which means metres with Z up.</param>
 public sealed record StoredTerrainMeta(
-    string? ModelHash, string? ModelName, string? Regex, bool RegexForMaterials, float Resolution);
+    string? ModelHash, string? ModelName, string? Regex, bool RegexForMaterials, float Resolution, FieldModelFrame? Frame = null);

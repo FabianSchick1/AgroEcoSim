@@ -111,12 +111,12 @@ try {
         if (d < best) { best = d; corner = [+wx.toFixed(3), +wy.toFixed(3), +wz.toFixed(3)]; }
       }
       return { facadeX: [fminX, fmaxX], onPlane, inFront, corner, cornerDistance: +best.toFixed(3),
-               facadeMarked: item.facade.value, simulated: item.simulate.value }; })()`);
+               facadeMarked: item.facade.value, simulated: item.simulate.value, cutout: layer.cutout }; })()`);
   console.log(JSON.stringify(fit));
   check('building wall lies on the facade plane', fit.onPlane >= 4, fit.onPlane);
   check('no building vertex stands in front of the facade', fit.inFront === 0, fit.inFront);
   check('building corner meets the facade end', fit.cornerDistance < 0.3, fit.corner);
-  check('facade building marked and out of the simulation', fit.facadeMarked && !fit.simulated);
+  check('facade building marked, cut open and simulated', fit.facadeMarked && fit.simulated && fit.cutout?.objects?.join() === '094975', fit.cutout);
 
   const request = await ev(`(() => { const r = window.__appstate.requestBody(); return { geo: r.GeoReference, env: r.Environment.map(e => ({ n: e.Name, x: e.Excluded, f: e.FacadeBuildings })) }; })()`);
   check('request carries the rotation', Math.abs(request.geo.Rotation - aligned.geo.rotation) < 1e-9, request);

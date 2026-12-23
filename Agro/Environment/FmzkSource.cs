@@ -45,9 +45,12 @@ public sealed class FmzkSource : IEnvironmentSource
 	readonly List<string> Classes;
 	readonly List<Shape> Shapes;
 	readonly double[] Box;
+	/// <summary>The system its .prj names, or null; the layer is then taken to be in the scene's.</summary>
+	readonly string? Crs;
 
-	FmzkSource(string hash, string name, List<string> classes, List<Shape> shapes, double[] box)
+	FmzkSource(string hash, string name, List<string> classes, List<Shape> shapes, double[] box, string? crs)
 	{
+		Crs = crs;
 		Hash = hash;
 		Name = name;
 		Classes = classes;
@@ -63,13 +66,14 @@ public sealed class FmzkSource : IEnvironmentSource
 	public static FmzkSource Read(byte[] source, string hash, string name)
 	{
 		using var archive = new ZipArchive(new MemoryStream(source, writable: false), ZipArchiveMode.Read);
-		ZipArchiveEntry? shp = null, dbf = null, cpg = null;
+		ZipArchiveEntry? shp = null, dbf = null, cpg = null, prj = null;
 		foreach (var entry in archive.Entries)
 		{
 			var extension = Path.GetExtension(entry.Name).ToLowerInvariant();
 			if (extension == ".shp" && shp == null) shp = entry;
 			else if (extension == ".dbf" && dbf == null) dbf = entry;
 			else if (extension == ".cpg" && cpg == null) cpg = entry;
+			else if (extension == ".prj" && prj == null) prj = entry;
 		}
 		if (shp == null || dbf == null)
 			throw new InvalidDataException("The ZIP holds no Shapefile (.shp with its .dbf). Expected the Flächen-Mehrzweckkarte of Stadt Wien.");
@@ -131,7 +135,7 @@ public sealed class FmzkSource : IEnvironmentSource
 		}
 		if (shapes.Count == 0)
 			throw new InvalidDataException("The Shapefile has no road or open-space polygons (LAYER Fahrbahn, Gehsteig, Grünfläche, ...).");
-		return new FmzkSource(hash, name, classes, shapes, box);
+		return new FmzkSource(hash, name, classes, shapes, box, prj == null ? null : FrameDocument.CrsOfPrj(Encoding.UTF8.GetString(ReadAll(prj))));
 	}
 
 	static byte[] ReadAll(ZipArchiveEntry entry)
@@ -167,8 +171,39 @@ public sealed class FmzkSource : IEnvironmentSource
 		return result;
 	}
 
+	/// <summary>The same map sheet with its corners in another coordinate system.</summary>
+	FmzkSource InSystem(string? crs)
+	{
+		if (!GeoProjection.Differ(Crs, crs, out var from, out var to)) return this;
+		var shapes = new List<Shape>(Shapes.Count);
+		var all = new[] { double.MaxValue, double.MaxValue, double.MinValue, double.MinValue };
+		foreach (var shape in Shapes)
+		{
+			var xy = new double[shape.Xy.Length];
+			var box = new[] { double.MaxValue, double.MaxValue, double.MinValue, double.MinValue };
+			for (int i = 0; i < xy.Length; i += 2)
+			{
+				if (!GeoProjection.TryConvert(from, to, shape.Xy[i], shape.Xy[i + 1], 0.0, out xy[i], out xy[i + 1])) return this;
+				for (int k = 0; k < 2; ++k)
+				{
+					box[k] = Math.Min(box[k], xy[i + k]);
+					box[2 + k] = Math.Max(box[2 + k], xy[i + k]);
+				}
+			}
+			for (int k = 0; k < 2; ++k)
+			{
+				all[k] = Math.Min(all[k], box[k]);
+				all[2 + k] = Math.Max(all[2 + k], box[2 + k]);
+			}
+			shapes.Add(new Shape(shape.Class, box, shape.Rings, xy));
+		}
+		return new FmzkSource(Hash, Name, Classes, shapes, all, crs);
+	}
+
 	public EnvironmentDataset Build(EnvironmentBuildOptions options)
 	{
+		var source = InSystem(options.Crs);
+		if (source != this) return source.Build(options);
 		var category = options.Category == ObstacleCategory.Surface ? ObstacleCategory.Surface : ObstacleCategory.Road;
 		var wanted = category == ObstacleCategory.Surface ? SurfaceClasses : RoadClasses;
 		var extent = options.Extent;

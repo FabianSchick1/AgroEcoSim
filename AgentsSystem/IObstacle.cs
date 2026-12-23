@@ -27,6 +27,8 @@ public enum ObstacleCategory : byte
     /// <summary>A ground area that is not a road: a square, a lawn, a courtyard.</summary>
     Surface = 5,
     Terrain = 6,
+    /// <summary>A mesh reconstructed from images or scans, showing whatever stood there.</summary>
+    Reconstruction = 7,
 }
 
 /// <summary>

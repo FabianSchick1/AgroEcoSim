@@ -14,9 +14,11 @@ public sealed record EnvironmentEntry(EnvironmentDataset Dataset, byte[] Blob)
 /// <summary>A request names an environment dataset the server no longer has.</summary>
 public sealed class EnvironmentUnavailableException(string message) : Exception(message);
 
-public sealed record EnvironmentLayerKey(string? Hash, double[]? Extent = null, string[]? Ground = null, string? Crs = null, string? Kind = null)
+public sealed record EnvironmentLayerKey(string? Hash, double[]? Extent = null, string[]? Ground = null, string? Crs = null, string? Kind = null,
+    LayerPlacement? Placement = null, LayerCutout? Cutout = null)
 {
-    public static EnvironmentLayerKey Of(EnvironmentLayerRequest layer, string? crs) => new(layer.Hash, layer.Extent, layer.Ground, crs, layer.Kind);
+    public static EnvironmentLayerKey Of(EnvironmentLayerRequest layer, string? crs) =>
+        new(layer.Hash, layer.Extent, layer.Ground, crs, layer.Kind, layer.Placement, layer.Cutout);
 }
 
 public interface IEnvironmentBuffer
@@ -27,6 +29,15 @@ public interface IEnvironmentBuffer
     /// <exception cref="InvalidDataException">The file cannot be read as what it claims to be;
     /// the message is meant for the person who uploaded it.</exception>
     EnvironmentEntry Add(byte[] source, string kind, string name, EnvironmentLayerKey layer);
+
+    /// <summary>
+    /// Reads an uploaded mesh, which cannot become a layer before it is aligned, and files its source.
+    /// </summary>
+    /// <exception cref="InvalidDataException">It is not a mesh, or not one that can be read.</exception>
+    MeshSource AddMesh(byte[] source, string name);
+
+    /// <summary>The mesh behind a hash, or null when there is none.</summary>
+    MeshSource? Mesh(string hash);
 
     /// <summary>The dataset behind a hash: remembered, or rebuilt from its stored source.</summary>
     bool TryGet(EnvironmentLayerKey layer, out EnvironmentEntry entry);
@@ -79,6 +90,7 @@ public sealed class EnvironmentBuffer(IRunStore store) : IEnvironmentBuffer
         IEnvironmentSource parsed;
         if (Recall("source:" + hash) is IEnvironmentSource known)
         {
+            //parsed again only for its message, when the file was dropped on the wrong section
             if (EnvironmentFormats.CategoryOfKind(kind) is { } expected && expected != known.Category
                 && !(known.UsesKind && expected == ObstacleCategory.Surface))
                 EnvironmentFormats.Parse(source, hash, name, kind);
@@ -95,6 +107,22 @@ public sealed class EnvironmentBuffer(IRunStore store) : IEnvironmentBuffer
         Remember("source:" + hash, parsed, parsed.Bytes);
         return Derive(layer with { Hash = hash, Kind = layer.Kind ?? kind }, parsed);
     }
+
+    public MeshSource AddMesh(byte[] source, string name)
+    {
+        var hash = Convert.ToHexString(SHA256.HashData(source)).ToLowerInvariant();
+        if (Recall("source:" + hash) is not MeshSource mesh)
+        {
+            mesh = EnvironmentFormats.Parse(source, hash, name, EnvironmentFormats.KindOf(ObstacleCategory.Reconstruction)) as MeshSource
+                ?? throw new InvalidDataException("This file is not a triangle mesh (GLB, glTF, OBJ, PLY, STL).");
+            Log(mesh);
+            Remember("source:" + hash, mesh, mesh.Bytes);
+        }
+        Store.StoreEnvironmentSource(hash, source);
+        return mesh;
+    }
+
+    public MeshSource? Mesh(string hash) => Source(hash) as MeshSource;
 
     public bool Has(string? hash)
     {
@@ -127,7 +155,7 @@ public sealed class EnvironmentBuffer(IRunStore store) : IEnvironmentBuffer
             ? new EnvironmentReport
             {
                 Objects = r.Objects, Triangles = r.Triangles, OnTerrain = r.OnTerrain, OnBuildings = r.OnBuildings,
-                OnNothing = r.OnNothing, UnknownSize = r.UnknownSize,
+                OnNothing = r.OnNothing, UnknownSize = r.UnknownSize, Drawn = r.Drawn,
             }
             : new EnvironmentReport { Objects = dataset.Objects.Length, Triangles = dataset.TriangleCount };
         if (dataset.Category == ObstacleCategory.Terrain && check?.Length > 0)
@@ -158,6 +186,8 @@ public sealed class EnvironmentBuffer(IRunStore store) : IEnvironmentBuffer
             EnvironmentEntry entry;
             try { entry = Derive(EnvironmentLayerKey.Of(layer, crs), source); }
             catch (InvalidDataException e) { throw new EnvironmentUnavailableException($"The environment layer '{layer.Name}' cannot be built: {e.Message}"); }
+            if (entry.Dataset.Report is { Drawn: false })
+                throw new EnvironmentUnavailableException($"'{layer.Name ?? entry.Dataset.Name}' has too many triangles to be simulated. Switch it off for the simulation, then start the run.");
             if (!result.Contains(entry.Dataset)) result.Add(entry.Dataset);
         }
         return result;
@@ -171,8 +201,7 @@ public sealed class EnvironmentBuffer(IRunStore store) : IEnvironmentBuffer
         IEnvironmentSource parsed;
         try
         {
-            //The name is not stored with the source; the request that asks for it carries one.
-            parsed = EnvironmentFormats.Parse(bytes, hash.ToLowerInvariant(), hash[..Math.Min(12, hash.Length)], null);
+            parsed = EnvironmentFormats.Parse(bytes, hash.ToLowerInvariant(), Store.Shelved(hash)?.Name ?? hash[..Math.Min(12, hash.Length)], null);
         }
         catch (Exception e)
         {
@@ -187,9 +216,10 @@ public sealed class EnvironmentBuffer(IRunStore store) : IEnvironmentBuffer
     {
         var extent = source.UsesExtent ? layer.Extent : null;
         var ground = source.UsesGround ? layer.Ground ?? [] : [];
-        var crs = source.UsesExtent || source.UsesGround ? layer.Crs : null;
+        var crs = layer.Crs;
+        var placement = source.UsesPlacement ? layer.Placement : null;
         var category = source.UsesKind ? EnvironmentFormats.CategoryOfKind(layer.Kind) ?? source.Category : source.Category;
-        var key = $"layer:{source.Hash}|{EnvironmentFormats.KeyOf(extent)}|{string.Join(",", ground)}|{crs}|{category}";
+        var key = $"layer:{source.Hash}|{EnvironmentFormats.KeyOf(extent)}|{string.Join(",", ground)}|{crs}|{category}|{EnvironmentDataset.VariantOf(placement, layer.Cutout)}";
         if (Recall(key) is EnvironmentEntry known) return known;
 
         GroundModel? model = null;
@@ -205,7 +235,10 @@ public sealed class EnvironmentBuffer(IRunStore store) : IEnvironmentBuffer
             }
         }
 
-        var dataset = source.Build(new EnvironmentBuildOptions { Extent = extent, Ground = model, Crs = crs, Category = category });
+        var dataset = EnvironmentFormats.BuildLayer(source, new EnvironmentBuildOptions
+        {
+            Extent = extent, Ground = model, Crs = crs, Category = category, Placement = placement, Cutout = layer.Cutout,
+        });
         var entry = new EnvironmentEntry(dataset, EnvironmentLayerSerializer.Serialize(dataset));
         Remember(key, entry, entry.Bytes);
         return entry;

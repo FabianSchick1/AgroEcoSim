@@ -3,29 +3,59 @@ import appstate from "../appstate";
 import { BaseRequestObject } from "./BaseRequestObject";
 import { MeshTerrainItem } from "./Terrain";
 import { Species } from "./Species";
+import { FieldModelFrame, fromFile, scaleOf } from "./FieldModel";
 import { makeSelectionPalette } from "../render/core/SelectionPalette";
 import { Vec3, distanceSq, vec3 } from "../render/core/Vec3";
 
 const seedPalette = makeSelectionPalette("#008");
 
+/** Depth below the soil surface at which an imported seed is planted, metres. */
+const SEED_DEPTH = 0.01;
+
+/** Scene coordinates to those of a tray, with the seed just below the tray's surface. */
+function toTray(x: number, y: number, z: number, fieldIndex: number) {
+    const tray = appstate.terrainList[fieldIndex];
+    if (!(tray instanceof MeshTerrainItem)) return { x, y, z };
+    return { x: x - tray.posx(), y: y + tray.sy() - SEED_DEPTH - tray.posy(), z: z - tray.posz() };
+}
+
 export class Seed extends BaseRequestObject
 {
     species: Signal<string>;
     constructor(spec: string, x: number, y: number, z: number, fieldIndex: number, globalCoordinates: boolean) {
-        if (appstate.terrainList[fieldIndex] instanceof MeshTerrainItem && globalCoordinates)
-        {
-            y += appstate.terrainList[fieldIndex].sy() - 0.01;
-
-            //the most recent json import has plant position in global coordinates, so let's bring them to local tray coords
-            x -= appstate.terrainList[fieldIndex].posx();
-            y -= appstate.terrainList[fieldIndex].posy();
-            z -= appstate.terrainList[fieldIndex].posz();
-        }
+        //the most recent json import has plant position in global coordinates, so let's bring them to local tray coords
+        if (globalCoordinates) ({ x, y, z } = toTray(x, y, z, fieldIndex));
 
         super(x, y, z, seedPalette, fieldIndex);
         this.species = signal(spec);
 
         appstate.needsRender.value = true;
+    }
+
+    /** Position in the file the seed came from, in the coordinates of the facade model. */
+    filePosition: { x: number; y: number; z: number } | undefined;
+
+    /**
+     * Keeps the seed in its place in the tray after the facade model was read differently.
+     *
+     * The tray grows, the depth of a seed does not. Other axes make a different tray, so there only
+     * a seed whose file position is known can follow.
+     */
+    follow(from: FieldModelFrame, to: FieldModelFrame) {
+        let p: { x: number; y: number; z: number };
+        if (from.up !== to.up) {
+            if (!this.filePosition) return;
+            const scene = fromFile(this.filePosition, to);
+            p = toTray(scene.x, scene.y, scene.z, this.fieldIndex.peek());
+        }
+        else {
+            const k = scaleOf(to) / scaleOf(from);
+            if (k === 1) return;
+            p = { x: k * this.px.peek(), y: k * (this.py.peek() + SEED_DEPTH) - SEED_DEPTH, z: k * this.pz.peek() };
+        }
+        this.px.value = p.x;
+        this.py.value = p.y;
+        this.pz.value = p.z;
     }
 
     /**

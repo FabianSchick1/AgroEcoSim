@@ -221,6 +221,7 @@ public class SimulationRunner : ISimulationRunner
             //WriteTerrain below, which already knows there was no imported field.
             FieldModelName = terrain != null && !string.IsNullOrEmpty(request.FieldModelPath) ? request.FieldModelPath : null,
             FieldModelHash = terrain?.ModelHash,
+            FieldModelFrame = terrain?.Frame,
             FieldItemRegex = terrain?.Pattern ?? request.FieldItemRegex,
             FieldItemRegexMaterial = terrain?.PatternForMaterial ?? (request.FieldItemRegexMaterial ?? false),
             //The resolution the TRAYS were built with, which is the one that was on screen when

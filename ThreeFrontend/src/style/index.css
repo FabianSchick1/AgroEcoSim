@@ -305,6 +305,11 @@ ul.scrollable-listing {
 	width: auto;
 }
 
+#hud ul.scrollable-listing.envFiles > li {
+	margin: 0;
+	padding: 1px 3px;
+}
+
 .envGrid {
 	display: grid;
 	grid-template-columns: repeat(auto-fill, minmax(10em, 1fr));

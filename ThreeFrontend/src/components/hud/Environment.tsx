@@ -1,8 +1,11 @@
 import { h, Fragment, ComponentChildren } from "preact";
 import { Signal, signal } from "@preact/signals";
-import appstate from "../../appstate";
+import appstate, { StoredDataset } from "../../appstate";
 import { Obstacles } from "./Obstacles";
-import { EnvironmentLayer, EnvironmentObject, GeoReference, ObstacleCategory, categoryLabels } from "../../helpers/EnvironmentLayer";
+import {
+    EnvironmentLayer, EnvironmentObject, GeoReference, LayerAlignment, ObstacleCategory, categoryLabels, categoryOfKind, epsgOf,
+} from "../../helpers/EnvironmentLayer";
+import { MAX_FIT, MIN_FIT, unitName } from "../../helpers/FieldModel";
 
 /**
  * Everything in the scene that is not a plant or its soil: the imported surroundings, the facade
@@ -62,21 +65,27 @@ function dragOf(category: ObstacleCategory) {
     return result;
 }
 
+const meshDrop = { label: "DROP MESH (GLB, OBJ, PLY, STL), WITH ITS FRAME FILE",
+    hint: "A triangle mesh of the surroundings, such as a photogrammetric reconstruction. A frame file (.json, .prj) dropped with it says where it belongs and is checked against the buildings. Without one, its place, unit and up axis are found from its shape; a mesh that does not fit clearly is refused." };
+
 function Drop(props: { category: ObstacleCategory }) {
+    const reconstruction = props.category === ObstacleCategory.Reconstruction;
     const drop = drops[props.category];
     const active = dragOf(props.category);
-    if (!drop) return <></>;
-    return <div class={`dropdown-area${active.value ? ' active' : ''}`} title={drop.hint}
+    const { label, hint } = reconstruction ? meshDrop : drop ?? { label: '', hint: '' };
+    if (!label) return <></>;
+    return <div class={`dropdown-area${active.value ? ' active' : ''}`} title={hint}
         onDragOver={e => e.preventDefault()}
         onDragEnter={() => active.value = true}
         onDragLeave={() => active.value = false}
         onDrop={async e => {
             e.preventDefault();
             active.value = false;
-            const files = e.dataTransfer?.files;
-            if (files) for (const file of Array.from(files)) await appstate.uploadEnvironment(file, drop.kind);
+            const files = Array.from(e.dataTransfer?.files ?? []);
+            if (reconstruction) await appstate.uploadReconstructions(files);
+            else for (const file of files) await appstate.uploadEnvironment(file, drop!.kind);
         }}>
-        {drop.label}
+        {label}
     </div>;
 }
 
@@ -123,6 +132,39 @@ function ReportLine(props: { layer: EnvironmentLayer }) {
     return <></>;
 }
 
+const placementTitles: Record<LayerAlignment['state'], string> = {
+    declared: 'Placed by its frame file',
+    refined: 'Frame file corrected',
+    fitted: 'Placed by its shape',
+    unchecked: 'Not checked',
+    rejected: 'Not placed',
+};
+
+const metres = (v: number) => v < 1 ? `${(v * 100).toFixed(0)} cm` : `${v.toFixed(1)} m`;
+
+/** Where a mesh was put, how sure that is, and the numbers behind it. */
+function PlacementReport(props: { layer: EnvironmentLayer }) {
+    const { layer } = props;
+    if (layer.category !== ObstacleCategory.Reconstruction) return <></>;
+    const a = layer.alignment;
+    if (!a) return <div class="envFacts">Placed as in the stored run.</div>;
+    const has = (v: number | null | undefined): v is number => typeof v === 'number';
+    const facts = [
+        has(a.edgeError) ? `±${metres(a.edgeError)} at its farthest corner` : '',
+        has(a.found) ? `${(a.found * 100).toFixed(0)} % of the building surfaces found` : '',
+        has(a.residual) ? `surfaces ${metres(a.residual)} apart` : '',
+        has(a.drift) ? `parts shifted by up to ${metres(a.drift)}` : '',
+    ].filter(x => x.length > 0).join(' · ');
+    const doubtful = a.state === 'rejected' || a.state === 'unchecked';
+    return <>
+        <div class={doubtful ? 'envWarning' : 'envFacts'} data-placement={a.state}><b>{placementTitles[a.state]}.</b> {a.message}</div>
+        {facts && a.state !== 'rejected' ? <div class="envFacts" title="Measured against the loaded buildings. A city model is generalised, so its walls and roofs differ from a detailed mesh by some centimetres anyway.">{facts}</div> : <></>}
+        {doubtful ? <div><button disabled={appstate.environmentBusy.value} title="Compares the mesh with the buildings that are loaded now. A frame file can also be dropped on the area above."
+            onClick={() => appstate.placeAgain(layer)}>Try again</button></div> : <></>}
+        {layer.isUndrawn ? <div class="envWarning">Too large for this viewport: placed, but neither drawn nor simulated.</div> : <></>}
+    </>;
+}
+
 function objectFacts(layer: EnvironmentLayer, info: EnvironmentObject['info']) {
     switch (layer.category) {
         case ObstacleCategory.Terrain: return `relief ${info.height.toFixed(1)} m`;
@@ -150,8 +192,8 @@ function ObjectRow(props: { layer: EnvironmentLayer; item: EnvironmentObject }) 
             <label title="Part of the simulated scene: shades the plants and stops them growing through it."><input type="checkbox" checked={item.simulate.value}
                 onChange={e => { item.simulate.value = e.currentTarget.checked; layer.touch(); }} />sim</label>
             {layer.category === ObstacleCategory.Building
-                ? <label title="The building that carries the green facade. It stays visible but leaves the simulation, because the facade's own model stands in for it."><input type="checkbox" checked={item.facade.value}
-                    onChange={e => layer.setFacade(item, e.currentTarget.checked)} />facade</label>
+                ? <label title="The building that carries the green facade. Aligning the facade cuts the model's box out of it, and the rest keeps shading the plants. Until then the whole building is left out of the simulation."><input type="checkbox" checked={item.facade.value}
+                    onChange={e => appstate.markFacade(layer, item, e.currentTarget.checked)} />facade</label>
                 : <></>}
         </span>
     </li>;
@@ -196,7 +238,14 @@ function LayerCard(props: { layer: EnvironmentLayer }) {
     if (layer.isMissing)
         return <div class="runCard envLayer" data-revision={revision}>
             <div><b>{layer.name}</b> <button onClick={() => appstate.removeLayer(layer)}>x</button></div>
-            <div class="envWarning">Missing on the server. Drop the file again.</div>
+            <div class="envWarning">Missing on the server. Drop the file again. <button onClick={() => appstate.reloadLayer(layer)}>Try again</button></div>
+        </div>;
+
+    if (!layer.obstacle)
+        return <div class="runCard envLayer" data-revision={revision}>
+            <div class="envRow"><b class="envGrow" title={layer.hash}>{layer.name}</b>
+                <button title="Remove this layer from the scene." onClick={() => appstate.removeLayer(layer)}>x</button></div>
+            <PlacementReport layer={layer} />
         </div>;
 
     return <div class="runCard envLayer" data-revision={revision}>
@@ -213,6 +262,8 @@ function LayerCard(props: { layer: EnvironmentLayer }) {
             {layer.objects.length} objects · {!appstate.categorySwitches[layer.category].simulate.value ? 'not simulated (category off)' : layer.simulate.value ? `${simulated} simulated` : 'not simulated'}{hidden > 0 ? ` · ${hidden} hidden` : ''}{facades.length > 0 ? ` · facade ${facades.join(', ')}` : ''}
         </div>
         <ReportLine layer={layer} />
+        <PlacementReport layer={layer} />
+        {layer.cutout ? <div class="envFacts" title="The box the facade model fills is taken out of this layer, so that no second wall stands among the plants.">facade cut out · {layer.cutout.width.toFixed(1)} × {(layer.cutout.top - layer.cutout.bottom).toFixed(1)} m</div> : <></>}
         <SelectedObject layer={layer} />
         <details open={listOpen.value} onToggle={e => listOpen.value = e.currentTarget.open}>
             <summary class="envFacts">objects</summary>
@@ -236,8 +287,8 @@ function LayerCard(props: { layer: EnvironmentLayer }) {
 
 /** "EPSG:31256" out of whichever of the half dozen spellings the file used. */
 function shortCrs(crs: string) {
-    const match = /EPSG[^0-9,]*(?:[0-9.]+[:/])?([0-9]+)(?:,|$)/i.exec(crs);
-    return match ? `EPSG:${match[1]}` : crs;
+    const code = epsgOf(crs);
+    return code ? `EPSG:${code}` : crs;
 }
 
 function GeoReferencePanel() {
@@ -310,13 +361,42 @@ function AlignmentReport() {
     const details = [
         `Wall facing ${result.wallFacing.toFixed(1)}°, ${result.wallLength.toFixed(1)} m long; model ${result.facadeWidth.toFixed(1)} m.`,
         `Wall before the model ${result.gapStart.toFixed(2)} m, after it ${result.gapEnd.toFixed(2)} m.`,
-        `Ground ${result.groundHeight.toFixed(2)} m becomes Y = 0 (assumes the model's Y = 0 is street level).`,
+        `Height ${result.geoReference.originH.toFixed(2)} m becomes Y = 0 (assumes the model's Y = 0 is street level).`,
+        result.terrainHeight !== undefined ? `It is the terrain in front of the wall; the wall itself starts at ${result.groundHeight.toFixed(2)} m.` : 'It is the lowest point of the wall. Load the terrain to use the street instead.',
         result.hintDistance !== undefined ? `Reference ${Math.abs(result.hintDistance).toFixed(2)} m ${result.hintDistance < 0 ? 'inside' : 'in front of'} the wall, at x = ${result.hintAlong?.toFixed(2)} m.` : 'No reference position: centred on the longest matching wall.',
         result.facingError !== undefined ? `Reference facing is off by ${result.facingError.toFixed(1)}°.` : '',
     ].filter(x => x.length > 0).join('\n');
-    return <div class="envFacts" title={details}>
+    return <><div class="envFacts" title={details}>
         Aligned to <b>{result.buildingId}</b> · wall {result.wallFacing.toFixed(1)}° · rotation {(result.geoReference.rotation ?? 0).toFixed(2)}° · fit {(result.planeDeviation * 100).toFixed(0)} cm
-    </div>;
+    </div>
+    {result.facingUncertainty !== undefined && result.offsetAt300 !== undefined
+        ? <div class="envFacts" title="How well the wall defines a direction. The city model's wall is not perfectly straight, and the facade model is. An error in the direction moves distant buildings, not the facade itself.">
+            direction ±{result.facingUncertainty.toFixed(2)}°, that is {metres(result.offsetAt300)} at 300 m{result.heightUncertainty !== undefined ? ` · height ±${metres(result.heightUncertainty)}` : ''}
+        </div> : <></>}
+    </>;
+}
+
+/** The model's unit, and how its size compares with the piece of wall it stands for. */
+function FacadeSize() {
+    const frame = appstate.fieldModelFrame.value;
+    const result = appstate.facadeAlignment.value;
+    const known = appstate.fieldModelHash.value.length > 0;
+    const message = appstate.fieldModelMessage.value;
+    const factor = result?.sizeFactor;
+    const fitted = frame.fit !== 1;
+    const difference = factor !== undefined ? (1 / factor - 1) * 100 : 0;
+    const possible = factor !== undefined && frame.fit * factor >= MIN_FIT && frame.fit * factor <= MAX_FIT;
+    return <>
+        <div class="envFacts" title={message}>Read in {unitName(frame.unit)}, {frame.up} up{fitted ? ` · size × ${frame.fit.toFixed(3)}` : ''}{!result && message ? `. ${message}` : ''}</div>
+        {factor !== undefined && result?.targetWidth !== undefined
+            ? <div class="envFacts" title="The piece of wall lies between building corners and steps in the roof line. If the model does not cover it on purpose, leave the size alone.">
+                {Math.abs(difference) < 0.05 ? 'As wide as its piece of wall' : `${Math.abs(difference).toFixed(1)} % ${difference < 0 ? 'narrower' : 'wider'} than its piece of wall`} ({result.facadeWidth.toFixed(2)} of {result.targetWidth.toFixed(2)} m)
+            </div> : <></>}
+        {known && (fitted || possible)
+            ? <label title="One factor for the whole model: trays, soil and seeds move together. Plants keep their real size."><input type="checkbox" name="facade-fit" checked={fitted}
+                disabled={appstate.facadeAlignBusy.value} onChange={e => appstate.fitFacade(e.currentTarget.checked)} />Fit size to wall</label>
+            : <></>}
+    </>;
 }
 
 function FacadeSection() {
@@ -358,6 +438,31 @@ function FacadeSection() {
         </div>
         {status ? <div class="envFacts">{status}</div> : <></>}
         <AlignmentReport />
+        <FacadeSize />
+    </>;
+}
+
+const kindLabel = (kind: string) => kind === 'facade' ? 'facade model' : categoryLabels[categoryOfKind(kind)].toLowerCase();
+
+function fileSize(bytes: number) {
+    return bytes >= 1e6 ? `${(bytes / 1e6).toFixed(0)} MB` : `${Math.max(1, Math.round(bytes / 1e3))} kB`;
+}
+
+/** Everything that was uploaded once, ready to be loaded again. */
+function StoredFiles() {
+    const files = appstate.datasets.value;
+    const status = appstate.datasetsStatus.value;
+    const busy = appstate.environmentBusy.value;
+    const row = (file: StoredDataset) => <li key={file.hash} class="envRow" data-dataset={file.kind}>
+        <span class="envGrow" title={`${file.name}\n${file.hash}`}>{file.name}</span>
+        <span class="envObjectFacts">{kindLabel(file.kind)} · {fileSize(file.size)}{file.inUse ? ' · in a run' : ''}</span>
+        <button disabled={busy} onClick={() => appstate.openDataset(file)}>Load</button>
+        <button title="Take this file off the list. Stored runs that use it keep it." onClick={() => appstate.removeDataset(file)}>x</button>
+    </li>;
+    return <>
+        {status ? <div class="envFacts">{status}</div> : <></>}
+        {files.length === 0 ? <div class="envFacts">Files you load are kept here.</div> : <ul class="scrollable-listing envFiles">{files.map(row)}</ul>}
+        <button onClick={() => appstate.refreshDatasets()}>Refresh</button>
     </>;
 }
 
@@ -380,9 +485,14 @@ export function Environment() {
         <CategorySection category={ObstacleCategory.Terrain} />
         <CategorySection category={ObstacleCategory.Road} />
         <CategorySection category={ObstacleCategory.Surface} />
+        <CategorySection category={ObstacleCategory.Reconstruction} />
 
         <Section id="facade" open title={categoryLabels[ObstacleCategory.Facade]} summary={facadeLoaded ? (appstate.facadeAlignment.value ? `aligned to ${appstate.facadeAlignment.value.buildingId}` : 'loaded') : 'none'}>
             <FacadeSection />
+        </Section>
+
+        <Section id="files" title="Files on the server" summary={`${appstate.datasets.value.length}`}>
+            <StoredFiles />
         </Section>
 
         <Section id="georeference" title="Georeference" summary={origin ? `rotation ${(origin.rotation ?? 0).toFixed(1)}°` : 'none'}>

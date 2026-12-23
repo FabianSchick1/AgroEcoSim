@@ -47,7 +47,8 @@ public sealed record ClientTerrain(
     string? ModelHash,
     string Pattern,
     bool PatternForMaterial,
-    float Resolution);
+    float Resolution,
+    FieldModelFrame Frame);
 
 public class SimulationHub : Hub
 {
@@ -101,12 +102,12 @@ public class SimulationHub : Hub
 
     public async Task Terrain(string terrainId, ushort hoursPerTick, string pattern, bool patternForMaterial, float resolution)
     {
-        if (TerrainBuffer.TryGetV2(terrainId, out var objData, out var modelHash))
+        if (TerrainBuffer.TryGetV2(terrainId, out var objData, out var modelHash, out var frame))
         {
-            var terrain = new SoilFormationsList(null, objData, 1f, pattern, patternForMaterial, resolution, false);
+            var terrain = new SoilFormationsList(null, objData, frame.Scale, pattern, patternForMaterial, resolution, false);
             lock (ClientTerrains)
             {
-                ClientTerrains[Context.ConnectionId] = new(terrain, modelHash, pattern, patternForMaterial, resolution);
+                ClientTerrains[Context.ConnectionId] = new(terrain, modelHash, pattern, patternForMaterial, resolution, frame);
                 Clients.Caller.Terrain(terrain.Serialize());
             }
         }
@@ -142,16 +143,14 @@ public class SimulationHub : Hub
 
         try
         {
-            //Parsed through the same buffer and the same coordinate system the upload endpoint
-            //uses. Anything else here would silently mirror or rotate a rebuilt facade against
-            //the run it claims to continue.
-            var key = TerrainBuffer.Add(objSource, CoordinateSystem.RH_rightPX_upPZ, source.FieldModelHash);
+            var frame = source.FieldModelFrame;
+            var key = TerrainBuffer.Add(objSource, frame, source.FieldModelHash);
             if (!TerrainBuffer.TryGetV2(key, out var objData)) return null;
 
-            var terrain = new SoilFormationsList(null, objData, 1f, source.FieldItemRegex,
+            var terrain = new SoilFormationsList(null, objData, frame.Scale, source.FieldItemRegex,
                 source.FieldItemRegexMaterial, source.FieldResolution, false);
             Console.WriteLine($"Rebuilt the terrain of run {sourceRunId} from stored field model {source.FieldModelHash[..12]}.");
-            return new(terrain, source.FieldModelHash, source.FieldItemRegex ?? "", source.FieldItemRegexMaterial, source.FieldResolution);
+            return new(terrain, source.FieldModelHash, source.FieldItemRegex ?? "", source.FieldItemRegexMaterial, source.FieldResolution, frame);
         }
         catch (Exception e)
         {

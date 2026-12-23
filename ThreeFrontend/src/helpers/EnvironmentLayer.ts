@@ -16,6 +16,7 @@ export const categoryLabels: Record<ObstacleCategory, string> = {
     [ObstacleCategory.Road]: "Roads",
     [ObstacleCategory.Surface]: "Surfaces",
     [ObstacleCategory.Terrain]: "Terrain",
+    [ObstacleCategory.Reconstruction]: "Reconstructions",
 };
 
 /** The `Kind` a layer of this category is uploaded and requested as. */
@@ -25,6 +26,7 @@ export const categoryKinds: Partial<Record<ObstacleCategory, string>> = {
     [ObstacleCategory.Terrain]: "terrain",
     [ObstacleCategory.Road]: "roads",
     [ObstacleCategory.Surface]: "surfaces",
+    [ObstacleCategory.Reconstruction]: "reconstructions",
 };
 
 export function categoryOfKind(kind: string | undefined): ObstacleCategory {
@@ -53,6 +55,7 @@ const categoryColors: Partial<Record<ObstacleCategory, string>> = {
     [ObstacleCategory.Terrain]: "#6f7560",
     [ObstacleCategory.Road]: "#55555b",
     [ObstacleCategory.Surface]: "#a29e94",
+    [ObstacleCategory.Reconstruction]: "#9a8d7c",
 };
 
 const classColors = new Map<string, string>([
@@ -97,6 +100,52 @@ export const highlightColors: Record<'hover' | 'select' | 'facade', RGB> = {
  * through a float before the origin has been subtracted from it.
  */
 export type GeoReference = { crs: string; originE: number; originN: number; originH: number; rotation?: number };
+
+/**
+ * Where a file without map coordinates belongs. Mirrors `LayerPlacement` on the server, which applies it:
+ * `target = pivotTarget + scale * rotation * (source - pivotSource)`, target in easting, northing, height.
+ */
+export type LayerPlacement = { crs?: string; pivotSource: number[]; pivotTarget: number[]; rotation: number[]; scale: number };
+
+/** A box taken out of a layer because the facade's own model fills it. Mirrors `LayerCutout` on the server. */
+export type LayerCutout = {
+    e: number; n: number;
+    /** Grid bearing of the depth axis, degrees clockwise from north. */
+    bearing: number;
+    width: number; depth: number; bottom: number; top: number;
+    /** Ids of the objects it applies to; undefined for the whole layer. */
+    objects?: string[];
+};
+
+/** How the server placed a mesh, and how sure it is. Mirrors `LayerAlignment`. */
+export type LayerAlignment = {
+    state: 'declared' | 'refined' | 'fitted' | 'unchecked' | 'rejected';
+    message: string;
+    placement?: LayerPlacement | null;
+    found?: number | null;
+    residual?: number | null;
+    edgeError?: number | null;
+    deviation?: number | null;
+    drift?: number | null;
+};
+
+//A stored request spells its members PivotSource, a session and the live server pivotSource.
+const member = (json: any, name: string) => json?.[name] ?? json?.[name[0].toUpperCase() + name.slice(1)];
+const numbers = (value: any, count: number) => Array.isArray(value) && value.length === count && value.every(Number.isFinite);
+
+export function readPlacement(json: any): LayerPlacement | undefined {
+    const pivotSource = member(json, 'pivotSource'), pivotTarget = member(json, 'pivotTarget');
+    const rotation = member(json, 'rotation'), scale = member(json, 'scale');
+    if (!numbers(pivotSource, 3) || !numbers(pivotTarget, 3) || !numbers(rotation, 9) || !(scale > 0)) return undefined;
+    return { crs: member(json, 'crs') ?? undefined, pivotSource, pivotTarget, rotation, scale };
+}
+
+export function readCutout(json: any): LayerCutout | undefined {
+    const box = ['e', 'n', 'bearing', 'width', 'depth', 'bottom', 'top'].map(name => member(json, name));
+    if (!numbers(box, 7)) return undefined;
+    const [e, n, bearing, width, depth, bottom, top] = box;
+    return { e, n, bearing, width, depth, bottom, top, objects: member(json, 'objects') ?? undefined };
+}
 
 /** One object of a layer as the blob describes it. */
 export type EnvironmentObjectInfo = {
@@ -144,9 +193,10 @@ export class EnvironmentObject {
     /** Part of the simulated scene: shades and stops plants. */
     simulate = signal(true);
     /**
-     * The building that carries the green facade. It exists twice once the facade's own model
-     * is loaded, so marking it also takes it out of the simulation - the generalised block of
-     * the city model would otherwise stand in front of the trays.
+     * The building that carries the green facade. Its wall exists twice once the facade's own
+     * model is loaded, and the generalised wall of the city model would stand among the trays.
+     * After the alignment the box of the model is cut out of the building; until then the whole
+     * building leaves the simulation.
      */
     facade = signal(false);
 
@@ -189,6 +239,12 @@ export class EnvironmentLayer {
     categoryVisible = true;
     extent: number[] | undefined;
     ground: string[] | undefined;
+    /** Only for a file that is not in map coordinates. */
+    placement: LayerPlacement | undefined;
+    cutout: LayerCutout | undefined;
+    alignment: LayerAlignment | undefined;
+    /** The switches of a layer whose dataset could not be fetched, kept for when it can. */
+    kept: Partial<EnvironmentLayerDescriptor> | undefined;
     report = signal<EnvironmentReport | undefined>(undefined);
     /** Index of the object under the cursor, or -1. */
     hovered = signal(-1);
@@ -239,7 +295,22 @@ export class EnvironmentLayer {
     }
 
     /** A layer known only by its description: its dataset is no longer on the server. */
-    static missing(hash: string, name: string, category: ObstacleCategory): EnvironmentLayer {
+    static missing(hash: string, name: string, category: ObstacleCategory, kept?: Partial<EnvironmentLayerDescriptor>): EnvironmentLayer {
+        const layer = EnvironmentLayer.empty(hash, name, category);
+        layer.missing = true;
+        layer.kept = kept;
+        return layer;
+    }
+
+    /** A mesh the server has but could not place. */
+    static unplaced(hash: string, name: string, category: ObstacleCategory, alignment: LayerAlignment): EnvironmentLayer {
+        const layer = EnvironmentLayer.empty(hash, name, category);
+        layer.alignment = alignment;
+        layer.simulate.value = false;
+        return layer;
+    }
+
+    private static empty(hash: string, name: string, category: ObstacleCategory) {
         return new EnvironmentLayer({
             version: 0, hash, category, name, crs: "", anchorE: 0, anchorN: 0, anchorH: 0,
             envelope: [0, 0, 0, 0, 0, 0], latitude: NaN, longitude: NaN,
@@ -247,7 +318,13 @@ export class EnvironmentLayer {
         });
     }
 
-    get isMissing() { return this.obstacle === undefined; }
+    private missing = false;
+
+    get isMissing() { return this.missing; }
+    /** A mesh without a trustworthy place. It is neither drawn nor simulated. */
+    get isUnplaced() { return !this.missing && this.category === ObstacleCategory.Reconstruction && this.placement === undefined; }
+    /** A placed mesh too large for this viewport. It cannot be simulated either. */
+    get isUndrawn() { return !this.missing && !this.isUnplaced && this.obstacle === undefined; }
 
     /** Places the mesh for a scene origin: the anchor's offset from it, in scene axes. */
     place(origin: GeoReference | undefined) {
@@ -312,10 +389,10 @@ export class EnvironmentLayer {
         this.sync();
     }
 
-    /** Marks or unmarks the facade building; marking also takes it out of the simulation. */
+    /** Marks or unmarks the facade building; marking also takes it out of the simulation, unless the facade is already cut out of it. */
     setFacade(item: EnvironmentObject, facade: boolean) {
         item.facade.value = facade;
-        item.simulate.value = !facade;
+        item.simulate.value = !facade || covers(this.cutout, item.info.id);
         this.touch();
     }
 
@@ -336,6 +413,67 @@ export class EnvironmentLayer {
 export function toScene(east: number, north: number, turn: number) {
     const c = Math.cos(turn), s = Math.sin(turn);
     return { x: east * c - north * s, z: -east * s - north * c };
+}
+
+const covers = (cutout: LayerCutout | undefined, id: string) =>
+    cutout !== undefined && (cutout.objects === undefined || cutout.objects.includes(id));
+
+const radians = (degrees: number | undefined) => (degrees ?? 0) * Math.PI / 180;
+
+/** The EPSG number out of whichever of the half dozen spellings a file used. */
+export function epsgOf(crs: string | undefined) {
+    return /EPSG[^0-9,]*(?:[0-9.]+[:/])?([0-9]+)(?:,|$)/i.exec(crs ?? '')?.[1];
+}
+
+/**
+ * For a renderer that draws a layer's ORIGINAL file (`GET /simulation/environment/{hash}/source`):
+ * `scene = matrix * (source - pivot)`.
+ *
+ * Subtract the pivot in doubles, or shift the vertices by it once, before anything becomes a
+ * float: a mesh in map coordinates is 340,000 m from its origin, where a float resolves three
+ * centimetres. The matrix is column-major, as WebGL, WebGPU and three expect it.
+ *
+ * Undefined for a layer without a placement, and for one placed in another coordinate system than
+ * the scene's: those are converted vertex by vertex on the server and have no single matrix.
+ */
+export function sourceToScene(placement: LayerPlacement | undefined, origin: GeoReference | undefined): { pivot: number[]; matrix: number[] } | undefined {
+    if (!placement || !origin) return undefined;
+    if (placement.crs && origin.crs && epsgOf(placement.crs) !== epsgOf(origin.crs)) return undefined;
+    const turn = radians(origin.rotation);
+    const r = placement.rotation, k = placement.scale;
+    const column = (i: number) => {
+        const p = toScene(k * r[i], k * r[3 + i], turn);
+        return [p.x, k * r[6 + i], p.z, 0];
+    };
+    const [e, n, h] = placement.pivotTarget;
+    const shift = toScene(e - origin.originE, n - origin.originN, turn);
+    return { pivot: placement.pivotSource, matrix: [...column(0), ...column(1), ...column(2), shift.x, h - origin.originH, shift.z, 1] };
+}
+
+/** The cut-out as a box in the scene: discard what lies inside. Local +X is its width, +Y up, +Z its depth. */
+export function cutoutInScene(cutout: LayerCutout, origin: GeoReference) {
+    const turn = radians(origin.rotation);
+    const centre = toScene(cutout.e - origin.originE, cutout.n - origin.originN, turn);
+    return {
+        centre: { x: centre.x, y: 0.5 * (cutout.bottom + cutout.top) - origin.originH, z: centre.z },
+        half: { x: 0.5 * cutout.width, y: 0.5 * (cutout.top - cutout.bottom), z: 0.5 * cutout.depth },
+        rotationY: Math.PI - (radians(cutout.bearing) - turn),
+    };
+}
+
+/** The cut-out belongs to the facade model, which stands still in the scene when the scene is moved on the map. */
+export function moveCutout(cutout: LayerCutout, from: GeoReference, to: GeoReference): LayerCutout {
+    const before = radians(from.rotation), after = radians(to.rotation);
+    const p = toScene(cutout.e - from.originE, cutout.n - from.originN, before);
+    const c = Math.cos(after), s = Math.sin(after), rise = to.originH - from.originH;
+    return {
+        ...cutout,
+        e: to.originE + p.x * c - p.z * s,
+        n: to.originN - p.x * s - p.z * c,
+        bearing: cutout.bearing + (to.rotation ?? 0) - (from.rotation ?? 0),
+        bottom: cutout.bottom + rise,
+        top: cutout.top + rise,
+    };
 }
 
 const trunkColor = fromHex("#6b4f36");
@@ -409,21 +547,45 @@ export type EnvironmentLayerDescriptor = {
     facade: string[];
     extent?: number[];
     ground?: string[];
+    placement?: LayerPlacement;
+    cutout?: LayerCutout;
+    alignment?: LayerAlignment;
 };
 
 export function describeLayer(layer: EnvironmentLayer): EnvironmentLayerDescriptor {
     return {
+        ...layer.kept,
         hash: layer.hash,
         kind: categoryKinds[layer.category] ?? "buildings",
         name: layer.name,
-        visible: layer.visible.peek(),
-        simulate: layer.simulate.peek(),
-        hidden: layer.objects.filter(o => !o.visible.peek()).map(o => o.info.id),
-        excluded: layer.excludedIds(),
-        facade: layer.facadeIds(),
-        extent: layer.extent,
-        ground: layer.ground,
+        visible: layer.kept?.visible ?? layer.visible.peek(),
+        simulate: layer.kept?.simulate ?? layer.simulate.peek(),
+        hidden: layer.kept?.hidden ?? layer.objects.filter(o => !o.visible.peek()).map(o => o.info.id),
+        excluded: layer.kept?.excluded ?? layer.excludedIds(),
+        facade: layer.kept?.facade ?? layer.facadeIds(),
+        extent: layer.kept?.extent ?? layer.extent,
+        ground: layer.kept?.ground ?? layer.ground,
+        placement: layer.kept?.placement ?? layer.placement,
+        cutout: layer.kept?.cutout ?? layer.cutout,
+        alignment: layer.kept?.alignment ?? layer.alignment,
     };
+}
+
+/**
+ * The switches of a layer once `cutout` replaces the one it has.
+ *
+ * A facade building the box is cut out of can be simulated: what is left of it shades the plants
+ * and no longer stands among them. Without a cut-out the whole building has to go.
+ */
+export function describeWithCutout(layer: EnvironmentLayer, cutout: LayerCutout | undefined): EnvironmentLayerDescriptor {
+    const result = describeLayer(layer);
+    const excluded = new Set(result.excluded);
+    for (const id of result.facade) {
+        const before = covers(layer.cutout, id), after = covers(cutout, id);
+        if (after && !before) excluded.delete(id);
+        else if (before && !after) excluded.add(id);
+    }
+    return { ...result, cutout, excluded: [...excluded] };
 }
 
 /** Applies stored switches to a freshly decoded layer. */

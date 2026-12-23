@@ -56,7 +56,7 @@ public class EnvironmentLayerRequest
     ///<summary>SHA-256 of the source file, lower-case hex, as the upload returned it.</summary>
     public string? Hash { get; set; }
 
-    ///<summary>What the dataset holds. Only "buildings" exists so far.</summary>
+    ///<summary>What the dataset holds: "buildings", "trees", "terrain", "roads", "surfaces" or "reconstructions".</summary>
     ///<example>buildings</example>
     public string? Kind { get; set; }
 
@@ -75,8 +75,9 @@ public class EnvironmentLayerRequest
     ///<summary>
     ///Ids of the buildings that carry the green facade. They exist twice once the facade's own
     ///detailed model is loaded - as a block in the city model and as that model - and are the
-    ///target the facade model is aligned to. Not used by the simulation itself; a facade
-    ///building is normally also listed in <see cref="Excluded"/>.
+    ///target the facade model is aligned to. The simulation itself uses <see cref="Cutout"/>: the
+    ///building stays and shades the scene, less the box the detailed model fills. Requests from
+    ///before that list the building in <see cref="Excluded"/> instead and still run as they did.
     ///</summary>
     public string[]? FacadeBuildings { get; set; }
 
@@ -86,4 +87,13 @@ public class EnvironmentLayerRequest
     //dropped before the terrain move onto it when it arrives, and a stored request still rebuilds
     //exactly the heights it ran with because it names the ground it stood on.
     public string[]? Ground { get; set; }
+
+    ///<summary>
+    ///Where a dataset without coordinates of its own belongs, as the alignment found it or its frame file
+    ///declared it. Null for a dataset that is already in map coordinates.
+    ///</summary>
+    public LayerPlacement? Placement { get; set; }
+
+    ///<summary>A box taken out of the layer because a more detailed model fills it.</summary>
+    public LayerCutout? Cutout { get; set; }
 }

@@ -4,7 +4,11 @@ import appstate from '../src/appstate';
 import BinaryReader from '../src/helpers/BinaryReader';
 import { Obstacle } from '../src/helpers/Obstacle';
 import { ObstacleCategory } from '../src/helpers/ObstacleCategory';
-import { EnvironmentLayer, describeLayer, obstacleName, toScene } from '../src/helpers/EnvironmentLayer';
+import {
+    EnvironmentLayer, cutoutInScene, describeLayer, describeWithCutout, moveCutout, obstacleName, sourceToScene, toScene,
+} from '../src/helpers/EnvironmentLayer';
+import { DEFAULT_FRAME, fromFile, readFrame } from '../src/helpers/FieldModel';
+import { Seed } from '../src/helpers/Seed';
 import { FacadeAlignment, facadeShape, readSiteReference } from '../src/helpers/FacadeAlignment';
 import { createMat4 } from '../src/render/core/Mat4';
 import { obstacleMappingGeometry } from '../src/render/core/ObstacleMappingGeometry';
@@ -24,7 +28,7 @@ function reset() {
     appstate.environmentStatus.value = '';
     for (const [category, s] of Object.entries(appstate.categorySwitches)) {
         s.visible.value = true;
-        s.simulate.value = ![ObstacleCategory.Terrain, ObstacleCategory.Road, ObstacleCategory.Surface].includes(Number(category));
+        s.simulate.value = ![ObstacleCategory.Terrain, ObstacleCategory.Road, ObstacleCategory.Surface, ObstacleCategory.Reconstruction].includes(Number(category));
     }
 }
 
@@ -439,7 +443,10 @@ describe('facade alignment', () => {
             -0.5, 0, -0.1, -0.5, 5, -0.1, -0.5, 0, 0.2,
         ]);
         const indices = [0, 1, 2, 0, 2, 3, 4, 5, 6, 7, 8, 9];
-        expect(facadeShape(positions, indices)).toEqual({ minX: -0.5, maxX: 10, planeZ: expect.closeTo(0.2, 6) });
+        const shape = facadeShape(positions, indices)!;
+        expect(shape).toMatchObject({ minX: -0.5, maxX: 10, minY: 0, maxY: 5, maxZ: 0.5 });
+        expect(shape.planeZ).toBeCloseTo(0.2, 6);
+        expect(shape.minZ).toBeCloseTo(-0.1, 6);
         expect(facadeShape(new Float32Array([0, 0, 0, 1, 0, 0, 0, 0, 1]), [0, 1, 2])).toBeUndefined();
     });
 
@@ -509,5 +516,143 @@ describe('roads and surfaces', () => {
         const fmzk = appstate.layers.peek().filter(l => l.hash === 'f00d');
         expect(fmzk.map(l => l.category)).toEqual([ObstacleCategory.Road, ObstacleCategory.Surface]);
         expect(fmzk.every(l => l.ground?.[0] === buildings.hash && !!l.extent)).toBe(true);
+    });
+});
+
+describe('placed meshes and the facade cut-out', () => {
+    beforeEach(reset);
+
+    const origin = { crs: 'urn:ogc:def:crs,crs:EPSG::31256', originE: 2793.841, originN: 339629.645, originH: 18.63, rotation: 60.13 };
+    //a quarter turn about the vertical after y-up became z-up, and centimetres
+    const placement = {
+        crs: 'EPSG:31256', pivotSource: [100, 200, -300], pivotTarget: [2750, 339750, 48], scale: 0.01,
+        rotation: [0, 0, 1, 1, 0, 0, 0, 1, 0],
+    };
+    const cutout = { e: 2802.462, n: 339613.35, bearing: 240.13, width: 37.739, depth: 1.933, bottom: 23.122, top: 30.803 };
+
+    test('the matrix for a renderer equals placing on the map and then in the scene', () => {
+        const { pivot, matrix: m } = sourceToScene(placement, origin)!;
+        const turn = origin.rotation * Math.PI / 180;
+        for (const p of [[0, 0, 0], [12345, -678, 910], [-40000, 3000, 25000]]) {
+            const d = p.map((v, i) => v - placement.pivotSource[i]), r = placement.rotation;
+            const map = [0, 1, 2].map(i => placement.pivotTarget[i] + placement.scale * (r[3 * i] * d[0] + r[3 * i + 1] * d[1] + r[3 * i + 2] * d[2]));
+            const flat = toScene(map[0] - origin.originE, map[1] - origin.originN, turn);
+            const q = p.map((v, i) => v - pivot[i]);
+            const scene = [0, 1, 2].map(i => m[i] * q[0] + m[4 + i] * q[1] + m[8 + i] * q[2] + m[12 + i]);
+            expect(scene[0]).toBeCloseTo(flat.x, 8);
+            expect(scene[1]).toBeCloseTo(map[2] - origin.originH, 8);
+            expect(scene[2]).toBeCloseTo(flat.z, 8);
+        }
+        expect(sourceToScene({ ...placement, crs: 'EPSG:25833' }, origin)).toBeUndefined();
+        expect(sourceToScene(undefined, origin)).toBeUndefined();
+    });
+
+    test('an aligned facade fills its cut-out along the scene axes', () => {
+        const box = cutoutInScene(cutout, origin);
+        expect(box.rotationY).toBeCloseTo(0, 10);
+        expect(box.half).toEqual({ x: cutout.width / 2, y: (cutout.top - cutout.bottom) / 2, z: cutout.depth / 2 });
+        expect(box.centre.x - box.half.x).toBeCloseTo(-0.446, 2);
+        expect(box.centre.x + box.half.x).toBeCloseTo(37.293, 2);
+    });
+
+    test('moving the scene on the map takes the cut-out along', () => {
+        const next = { ...origin, originE: 2700, originN: 339000, originH: 20, rotation: 12.5 };
+        const moved = cutoutInScene(moveCutout(cutout, origin, next), next), still = cutoutInScene(cutout, origin);
+        for (const key of ['x', 'y', 'z'] as const) expect(moved.centre[key]).toBeCloseTo(still.centre[key], 7);
+        expect(moved.rotationY).toBeCloseTo(still.rotationY, 10);
+    });
+
+    test('a facade building is simulated again once the facade is cut out of it', async () => {
+        const layer = appstate.addLayerFromBlob(bytes)!;
+        await appstate.markFacade(layer, layer.objects[1], true);
+        expect(layer.excludedIds()).toEqual(['B002']);
+        const own = { ...cutout, objects: ['B002'] };
+        expect(describeWithCutout(layer, own)).toMatchObject({ excluded: [], facade: ['B002'], cutout: own });
+        const cut = appstate.addLayerFromBlob(bytes, describeWithCutout(layer, own))!;
+        expect(cut.excludedIds()).toEqual([]);
+        expect(describeWithCutout(cut, undefined).excluded).toEqual(['B002']);
+        const [entry] = (appstate as any).requestBody().Environment;
+        expect(entry).toMatchObject({ Cutout: own, Excluded: [], FacadeBuildings: ['B002'] });
+    });
+
+    test('moving the scene quickly cuts the box once more, at its last place', async () => {
+        const descriptor = { ...describeWithCutout(appstate.addLayerFromBlob(bytes)!, { ...cutout, objects: ['B002'] }), hash: decode().hash, facade: ['B002'] };
+        const cuts: string[] = [];
+        (global as any).fetch = jest.fn().mockImplementation(async (url: string) => {
+            const cut = new URLSearchParams(String(url).split('?')[1]).get('cutout');
+            if (cut && !String(url).includes('/report')) cuts.push(cut);
+            return { ok: true, status: 200, json: async () => ({}), arrayBuffer: async () => bytes.slice().buffer };
+        });
+        await appstate.restoreEnvironment(origin, [descriptor]);
+        cuts.length = 0;
+        const last = { ...origin, originE: 2703, rotation: 61 };
+        for (const originE of [2701, 2702, 2703]) appstate.setGeoReference({ ...origin, originE });
+        appstate.setGeoReference(last);
+        await (appstate as any).cutting;
+        const moved = moveCutout({ ...cutout, objects: ['B002'] } as any, origin, last);
+        expect(cuts).toHaveLength(1);
+        expect(appstate.layers.peek()[0].cutout).toEqual(moved);
+        appstate.setGeoReference(origin);
+        await (appstate as any).cutting;
+        expect(appstate.layers.peek()[0].cutout).toEqual({ ...cutout, objects: ['B002'] });
+    });
+
+    test('a mesh without a place keeps its card and stays out of the request', async () => {
+        appstate.addLayerFromBlob(bytes);
+        const answers: Record<string, any> = {
+            '/environment/mesh': { hash: 'mesh1', kind: 'reconstructions', name: 'scan.glb', triangles: 5, drawn: true, frame: null },
+            '/environment/mesh1/place': { state: 'rejected', message: 'It fits nowhere.', placement: null },
+        };
+        const fetchMock = jest.fn().mockImplementation(async (url: string) => {
+            const key = Object.keys(answers).find(k => String(url).split('?')[0].endsWith(k));
+            return { ok: true, status: 200, json: async () => key ? answers[key] : [], arrayBuffer: async () => bytes.slice().buffer };
+        });
+        (global as any).fetch = fetchMock;
+        const frame = Object.assign(new File(['{}'], 'frame.json'), { text: async () => '{"crs":"EPSG:31256"}' });
+        await appstate.uploadReconstructions([new File(['x'], 'scan.glb'), frame]);
+        const mesh = appstate.layers.peek().find(l => l.category === ObstacleCategory.Reconstruction)!;
+        expect(mesh.isUnplaced).toBe(true);
+        expect(mesh.isMissing).toBe(false);
+        expect(appstate.environmentStatus.peek()).toContain('It fits nowhere.');
+        expect((appstate as any).requestBody().Environment.map((e: any) => e.Kind)).toEqual(['buildings']);
+        const place = fetchMock.mock.calls.find(c => String(c[0]).includes('/place'))!;
+        expect(JSON.parse(place[1].body)).toMatchObject({ Frame: '{"crs":"EPSG:31256"}', Buildings: [appstate.layers.peek()[0].hash] });
+
+        await appstate.restoreEnvironment(undefined, [describeLayer(mesh)]);
+        expect(appstate.layers.peek()[0]).toMatchObject({ isUnplaced: true, alignment: { state: 'rejected' } });
+    });
+
+    test('a stored request gives back its placement and cut-out', async () => {
+        const fetchMock = jest.fn().mockResolvedValue({ ok: false, status: 404 });
+        (global as any).fetch = fetchMock;
+        const pascal = (o: any) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k[0].toUpperCase() + k.slice(1), v]));
+        await appstate.restoreEnvironment(undefined, [{ Hash: 'feed', Kind: 'reconstructions', Name: 'scan.glb', Simulate: false, Placement: pascal(placement), Cutout: pascal(cutout) }]);
+        const url = String(layerCalls(fetchMock)[0][0]);
+        expect(url).toContain('kind=reconstructions');
+        expect(JSON.parse(new URLSearchParams(url.split('?')[1]).get('placement')!)).toEqual(placement);
+        const [layer] = appstate.layers.peek();
+        expect(layer.isMissing).toBe(true);
+        expect(describeLayer(layer)).toMatchObject({ placement, cutout, simulate: false });
+    });
+});
+
+describe('reading a facade model', () => {
+    test('units, axes and size apply to every point of the file', () => {
+        expect(fromFile({ x: 1, y: 2, z: 3 }, DEFAULT_FRAME)).toEqual({ x: 1, y: 3, z: -2 });
+        const cm = fromFile({ x: 100, y: 200, z: 300 }, readFrame({ Unit: 0.01, Up: 'Y', Fit: 1.02 }));
+        expect(cm.x).toBeCloseTo(1.02, 12);
+        expect(cm.y).toBeCloseTo(2.04, 12);
+        expect(cm.z).toBeCloseTo(3.06, 12);
+        expect(readFrame(null)).toEqual(DEFAULT_FRAME);
+    });
+
+    test('a seed keeps its place in the tray and its depth when the model changes size', () => {
+        const seed = new Seed('sp', 0.5, 0.29, 0.2, 0, false);
+        seed.follow(DEFAULT_FRAME, { unit: 1, up: 'Z', fit: 1.1 });
+        expect(seed.px.peek()).toBeCloseTo(0.55, 12);
+        expect(seed.pz.peek()).toBeCloseTo(0.22, 12);
+        expect(seed.py.peek()).toBeCloseTo(0.3 * 1.1 - 0.01, 12);
+        seed.follow({ unit: 1, up: 'Z', fit: 1.1 }, DEFAULT_FRAME);
+        expect(seed.py.peek()).toBeCloseTo(0.29, 12);
     });
 });

@@ -3,6 +3,7 @@ import { writeFileSync } from 'node:fs';
 
 const [url] = process.argv.slice(2);
 const W = +(process.env.W || 640), H = +(process.env.H || 400);
+const BACKEND = process.env.BACKEND || 'localhost:7315';
 const RUN = process.env.RUN !== '0';
 const OUT = process.env.OUT;
 const save = (name, img) => { if (OUT) writeFileSync(`${OUT}/${name}.rgba`, img); };
@@ -158,16 +159,16 @@ try {
       if (s.runId) runId = s.runId;
       if (runId && !s.computing && s.frames > 0) break;
     }
-    const stored = runId ? await ev(`fetch(location.protocol + '//localhost:7315/simulation/run/${runId}').then(r => r.json())`, true) : null;
+    const stored = runId ? await ev(`fetch(location.protocol + '//${BACKEND}/simulation/run/${runId}').then(r => r.json())`, true) : null;
     check('run stored with its buildings', !!stored && stored.buildings === 79 && stored.hasEnvironment && stored.environmentLayers === 1,
       stored && { status: stored.status, buildings: stored.buildings, obstacles: stored.obstacles, hasEnvironment: stored.hasEnvironment });
 
     if (runId && stored?.hasCheckpoint) {
-      await ev(`fetch(location.protocol + '//localhost:7315/simulation/run/${runId}').then(r => r.json()).then(run => window.__appstate.resumeStoredRun(run, 48))`, true);
+      await ev(`fetch(location.protocol + '//${BACKEND}/simulation/run/${runId}').then(r => r.json()).then(run => window.__appstate.resumeStoredRun(run, 48))`, true);
       let resumed = null;
       for (let i = 0; i < 300; ++i) {
         await sleep(1000);
-        resumed = await ev(`fetch(location.protocol + '//localhost:7315/simulation/run/${runId}').then(r => r.json())`, true);
+        resumed = await ev(`fetch(location.protocol + '//${BACKEND}/simulation/run/${runId}').then(r => r.json())`, true);
         if (resumed.status !== 'running' && resumed.lastStep > stored.lastStep && !(await ev(`window.__appstate.computing.value`))) break;
       }
       check('resumed run carries on with its buildings', resumed.status === 'complete' && resumed.lastStep === stored.lastStep * 2 && resumed.buildings === 79,

@@ -13,6 +13,10 @@ public sealed class EnvironmentBuildOptions
 	public GroundModel? Ground { get; init; }
 	public string? Crs { get; init; }
 	public ObstacleCategory? Category { get; init; }
+	/// <summary>Where a source without coordinates of its own belongs.</summary>
+	public LayerPlacement? Placement { get; init; }
+	/// <summary>A box the layer leaves free for a more detailed model.</summary>
+	public LayerCutout? Cutout { get; init; }
 }
 
 public interface IEnvironmentSource
@@ -23,6 +27,8 @@ public interface IEnvironmentSource
 	bool UsesExtent { get; }
 	bool UsesGround { get; }
 	bool UsesKind => false;
+	/// <summary>Whether the file does not say where it belongs, so that a placement has to.</summary>
+	bool UsesPlacement => false;
 	long Bytes { get; }
 	EnvironmentDataset Build(EnvironmentBuildOptions options);
 }
@@ -35,75 +41,106 @@ public sealed class EnvironmentReport
 	public int OnBuildings { get; set; }
 	public int OnNothing { get; set; }
 	public int UnknownSize { get; set; }
+	/// <summary>False for a mesh too large for the layer blob: placed, but neither drawn nor simulated.</summary>
+	public bool Drawn { get; set; } = true;
 	public int CheckedBuildings { get; set; }
 	public double? Median { get; set; }
 	public double? P90 { get; set; }
 	public double? SignedMedian { get; set; }
 }
 
+/// <summary>
+/// One kind of file the importer understands. A new modality is one more entry in <see cref="EnvironmentFormats.All"/>.
+/// </summary>
+/// <param name="Categories">What its layers can hold; the first is what it is when nobody says.</param>
+/// <param name="Description">Completes "This is ...".</param>
+/// <param name="Matches">Recognises the content, from the whole file and its first 64 KiB as text without leading white space.
+/// The file's name and the section it was dropped on are not evidence.</param>
+public sealed record EnvironmentFormat(ObstacleCategory[] Categories, string Description, EnvironmentFormat.Test Matches,
+	Func<byte[], string, string, IEnvironmentSource> Read)
+{
+	public delegate bool Test(ReadOnlySpan<byte> source, string head);
+	public ObstacleCategory Category => Categories[0];
+}
+
 public static class EnvironmentFormats
 {
-	public static ObstacleCategory? Detect(ReadOnlySpan<byte> source)
+	/// <summary>Tried in this order.</summary>
+	public static readonly EnvironmentFormat[] All =
+	[
+		new([ObstacleCategory.Road, ObstacleCategory.Surface], "a Shapefile ZIP of the Flächen-Mehrzweckkarte",
+			(source, _) => FmzkSource.IsZip(source), FmzkSource.Read),
+		new([ObstacleCategory.Building], "a CityGML building file",
+			(_, head) => head.StartsWith('<') && Has(head, "CityModel"), (source, hash, name) => new CityGmlSource(source, hash, name)),
+		new([ObstacleCategory.Tree], "a GeoJSON tree catalogue",
+			(_, head) => head.StartsWith('{') && Has(head, "FeatureCollection") && Has(head, "\"Point\""), TreeCatalogSource.Read),
+		new([ObstacleCategory.Terrain], "a DXF terrain model",
+			(_, head) => !head.StartsWith('<') && !head.StartsWith('{') && Has(head, "SECTION") && (Has(head, "HEADER") || Has(head, "ENTITIES")), TerrainTinSource.Read),
+		Mesh("a glTF mesh", GltfReader.Matches, GltfReader.Read),
+		Mesh("a PLY mesh", (source, _) => PlyReader.Matches(source), source => PlyReader.Read(source)),
+		Mesh("an STL mesh", StlReader.Matches, source => StlReader.Read(source)),
+		Mesh("an OBJ mesh", (_, head) => ObjReader.Matches(head), source => ObjReader.Read(source)),
+	];
+
+	static EnvironmentFormat Mesh(string description, EnvironmentFormat.Test matches, Func<byte[], MeshModel> read) =>
+		new([ObstacleCategory.Reconstruction], description, matches, (source, hash, name) => new MeshSource(read(source), hash, name));
+
+	static bool Has(string text, string part) => text.Contains(part, StringComparison.Ordinal);
+
+	static readonly (ObstacleCategory Category, string Kind)[] Kinds =
+	[
+		(ObstacleCategory.Building, "buildings"), (ObstacleCategory.Tree, "trees"), (ObstacleCategory.Terrain, "terrain"),
+		(ObstacleCategory.Road, "roads"), (ObstacleCategory.Surface, "surfaces"), (ObstacleCategory.Reconstruction, "reconstructions"),
+	];
+
+	public static EnvironmentFormat? FormatOf(ReadOnlySpan<byte> source)
 	{
-		if (FmzkSource.IsZip(source)) return ObstacleCategory.Road;
 		var head = Encoding.UTF8.GetString(source[..Math.Min(source.Length, 65536)]);
 		var start = 0;
-		while (start < head.Length && (char.IsWhiteSpace(head[start]) || head[start] == '﻿')) ++start;
-		if (start >= head.Length) return null;
-		if (head[start] == '<')
-			return head.Contains("CityModel", StringComparison.Ordinal) ? ObstacleCategory.Building : null;
-		if (head[start] == '{')
-			return head.Contains("FeatureCollection", StringComparison.Ordinal) && head.Contains("\"Point\"", StringComparison.Ordinal)
-				? ObstacleCategory.Tree : null;
-		var dxf = head.Contains("SECTION", StringComparison.Ordinal)
-			&& (head.Contains("HEADER", StringComparison.Ordinal) || head.Contains("ENTITIES", StringComparison.Ordinal));
-		return dxf ? ObstacleCategory.Terrain : null;
+		while (start < head.Length && (char.IsWhiteSpace(head[start]) || head[start] == '\uFEFF')) ++start;
+		head = head[start..];
+		foreach (var format in All)
+			if (format.Matches(source, head)) return format;
+		return null;
 	}
 
-	public static ObstacleCategory? CategoryOfKind(string? kind) => kind?.ToLowerInvariant() switch
-	{
-		"buildings" => ObstacleCategory.Building,
-		"trees" => ObstacleCategory.Tree,
-		"terrain" => ObstacleCategory.Terrain,
-		"roads" => ObstacleCategory.Road,
-		"surfaces" => ObstacleCategory.Surface,
-		_ => null,
-	};
+	public static ObstacleCategory? Detect(ReadOnlySpan<byte> source) => FormatOf(source)?.Category;
 
-	public static string KindOf(ObstacleCategory category) => category switch
+	public static ObstacleCategory? CategoryOfKind(string? kind)
 	{
-		ObstacleCategory.Building => "buildings",
-		ObstacleCategory.Tree => "trees",
-		ObstacleCategory.Terrain => "terrain",
-		ObstacleCategory.Road => "roads",
-		ObstacleCategory.Surface => "surfaces",
-		_ => category.ToString().ToLowerInvariant(),
-	};
+		foreach (var (category, name) in Kinds)
+			if (string.Equals(name, kind, StringComparison.OrdinalIgnoreCase)) return category;
+		return null;
+	}
 
-	static string Describe(ObstacleCategory category) => category switch
+	public static string KindOf(ObstacleCategory category)
 	{
-		ObstacleCategory.Building => "a CityGML building file",
-		ObstacleCategory.Tree => "a GeoJSON tree catalogue",
-		ObstacleCategory.Terrain => "a DXF terrain model",
-		ObstacleCategory.Road => "a Shapefile ZIP of the Flächen-Mehrzweckkarte",
-		_ => "an environment file",
-	};
+		foreach (var (known, name) in Kinds)
+			if (known == category) return name;
+		return category.ToString().ToLowerInvariant();
+	}
 
 	public static IEnvironmentSource Parse(byte[] source, string hash, string name, string? kind)
 	{
-		var detected = Detect(source)
-			?? throw new InvalidDataException("This file is neither CityGML buildings, a GeoJSON tree catalogue, a DXF terrain model nor a Shapefile ZIP.");
-		var expected = CategoryOfKind(kind);
-		if (expected == ObstacleCategory.Surface) expected = ObstacleCategory.Road;
-		if (expected.HasValue && expected.Value != detected)
-			throw new InvalidDataException($"This is {Describe(detected)}, not {KindOf(expected.Value)}. Drop it on {KindOf(detected)}.");
-		return detected switch
-		{
-			ObstacleCategory.Building => new CityGmlSource(source, hash, name),
-			ObstacleCategory.Tree => TreeCatalogSource.Read(source, hash, name),
-			ObstacleCategory.Road => FmzkSource.Read(source, hash, name),
-			_ => TerrainTinSource.Read(source, hash, name),
-		};
+		var format = FormatOf(source) ?? throw new InvalidDataException(
+			"This file is neither CityGML buildings, a GeoJSON tree catalogue, a DXF terrain model, a Shapefile ZIP nor a triangle mesh (GLB, glTF, OBJ, PLY, STL).");
+		if (CategoryOfKind(kind) is { } expected && Array.IndexOf(format.Categories, expected) < 0)
+			throw new InvalidDataException($"This is {format.Description}, not {KindOf(expected)}. Drop it on {KindOf(format.Category)}.");
+		return format.Read(source, hash, name);
+	}
+
+	/// <summary>
+	/// Builds the layer a request describes: the source's own geometry, then the steps every kind of source shares.
+	/// </summary>
+	public static EnvironmentDataset BuildLayer(IEnvironmentSource source, EnvironmentBuildOptions options)
+	{
+		var dataset = source.Build(options).InSystem(options.Crs);
+		if (options.Cutout != null) dataset = options.Cutout.Apply(dataset);
+		var variant = EnvironmentDataset.VariantOf(source.UsesPlacement ? options.Placement : null, options.Cutout);
+		//a source may hand out one dataset for every layer
+		if (dataset.Variant != variant) dataset = dataset.With(dataset.Positions, dataset.Indices, dataset.Objects);
+		dataset.Variant = variant;
+		return dataset;
 	}
 
 	public static double[]? ParseExtent(string? text)

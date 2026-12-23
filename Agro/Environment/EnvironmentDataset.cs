@@ -95,8 +95,13 @@ public sealed class EnvironmentDataset
 
 	public EnvironmentReport? Report { get; init; }
 
+	/// <summary>What a request chose for this layer beyond its file and kind. Two layers of one file can differ in it.</summary>
+	public string Variant { get; internal set; } = "";
+	public static string VariantOf(LayerPlacement? placement, LayerCutout? cutout) =>
+		placement == null && cutout == null ? "" : $"{placement?.Key}|{cutout?.Key}";
+
 	internal EnvironmentDataset(string hash, string name, ObstacleCategory category, string? crs, double[] positions,
-		int[] indices, EnvironmentObject[] objects, int forcedEars, int degenerate)
+		int[] indices, EnvironmentObject[] objects, int forcedEars, int degenerate, double[]? extent = null)
 	{
 		Hash = hash;
 		Name = name;
@@ -109,13 +114,9 @@ public sealed class EnvironmentDataset
 		ForcedEars = forcedEars;
 		DegeneratePolygons = degenerate;
 
-		var envelope = new[] { double.MaxValue, double.MaxValue, double.MaxValue, double.MinValue, double.MinValue, double.MinValue };
-		for (int i = 0; i < positions.Length; i += 3)
-			for (int k = 0; k < 3; ++k)
-			{
-				envelope[k] = Math.Min(envelope[k], positions[i + k]);
-				envelope[3 + k] = Math.Max(envelope[3 + k], positions[i + k]);
-			}
+		//Given for a dataset that is placed but too large to carry its geometry, and for one with a
+		//piece cut out, whose anchor should not move because of it.
+		var envelope = extent ?? EnvelopeOf(positions);
 		Envelope = envelope;
 
 		//Whole metres, so an origin taken from the anchor reads as a number a person can retype.
@@ -126,7 +127,7 @@ public sealed class EnvironmentDataset
 		Array.Sort(grounds);
 		//The median, not the minimum: one building at the bottom of a slope would otherwise put
 		//the whole district on stilts.
-		AnchorH = grounds.Length > 0 ? Math.Round(grounds[grounds.Length / 2], 2) : 0.0;
+		AnchorH = Math.Round(grounds.Length > 0 ? grounds[grounds.Length / 2] : envelope[2], 2);
 
 		if (Epsg != 0 && GeoProjection.TryToWgs84(Epsg, AnchorE, AnchorN, AnchorH, out var lat, out var lon))
 		{
@@ -138,6 +139,49 @@ public sealed class EnvironmentDataset
 			AnchorLatitude = double.NaN;
 			AnchorLongitude = double.NaN;
 		}
+	}
+
+	static double[] EnvelopeOf(double[] positions)
+	{
+		var envelope = new[] { double.MaxValue, double.MaxValue, double.MaxValue, double.MinValue, double.MinValue, double.MinValue };
+		for (int i = 0; i < positions.Length; i += 3)
+			for (int k = 0; k < 3; ++k)
+			{
+				envelope[k] = Math.Min(envelope[k], positions[i + k]);
+				envelope[3 + k] = Math.Max(envelope[3 + k], positions[i + k]);
+			}
+		return envelope;
+	}
+
+	/// <summary>The same dataset with part of its geometry replaced.</summary>
+	internal EnvironmentDataset With(double[] positions, int[] indices, EnvironmentObject[] objects) =>
+		new(Hash, Name, Category, Crs, positions, indices, objects, ForcedEars, DegeneratePolygons, Envelope) { Report = Report };
+
+	/// <summary>
+	/// The dataset in another coordinate system; itself when it is already in that one or either of them is unknown.
+	/// </summary>
+	/// <remarks>Vertex by vertex. Two projections differ in scale and heading, so moving the dataset as a whole would be
+	/// right at one point and centimetres to decimetres off a few hundred metres from it.</remarks>
+	public EnvironmentDataset InSystem(string? crs)
+	{
+		if (!GeoProjection.Differ(Crs, crs, out var from, out var to)) return this;
+		var positions = (double[])Positions.Clone();
+		for (int i = 0; i < positions.Length; i += 3)
+			if (!GeoProjection.TryConvert(from, to, positions[i], positions[i + 1], positions[i + 2], out positions[i], out positions[i + 1]))
+				return this;
+		double[]? envelope = null;
+		if (positions.Length == 0)
+		{
+			//only the box is known: its corners, converted
+			envelope = [double.MaxValue, double.MaxValue, Envelope[2], double.MinValue, double.MinValue, Envelope[5]];
+			for (int corner = 0; corner < 4; ++corner)
+			{
+				if (!GeoProjection.TryConvert(from, to, Envelope[3 * (corner & 1)], Envelope[1 + 3 * (corner >> 1)], Envelope[2], out var e, out var n)) return this;
+				envelope[0] = Math.Min(envelope[0], e); envelope[3] = Math.Max(envelope[3], e);
+				envelope[1] = Math.Min(envelope[1], n); envelope[4] = Math.Max(envelope[4], n);
+			}
+		}
+		return new(Hash, Name, Category, crs, positions, Indices, Objects, ForcedEars, DegeneratePolygons, envelope) { Report = Report };
 	}
 
 	/// <summary>
