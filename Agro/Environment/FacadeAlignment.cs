@@ -32,8 +32,13 @@ public sealed class FacadeAlignmentRequest
 	public FacadeShape? Facade { get; set; }
 	public double? Latitude { get; set; }
 	public double? Longitude { get; set; }
+	/// <summary>The position in the buildings' own coordinates, used when there is no latitude and longitude.</summary>
+	public double? Easting { get; set; }
+	public double? Northing { get; set; }
 	public double? Facing { get; set; }
 	public FacadeAlignmentBuildings[]? Buildings { get; set; }
+	/// <summary>The scene's coordinate system. Buildings in another one are converted.</summary>
+	public string? Crs { get; set; }
 }
 
 public sealed class FacadeAlignmentResult
@@ -124,6 +129,8 @@ public static class FacadeAlignment
 			if (epsg == 0 || !GeoProjection.TryFromWgs84(epsg, request.Latitude!.Value, request.Longitude!.Value, 0.0, out hintE, out hintN))
 				throw new InvalidDataException("The buildings are in a coordinate system the server cannot place a latitude and longitude in.");
 		}
+		else if (request.Easting is { } easting && request.Northing is { } northing && double.IsFinite(easting + northing))
+			(hasHint, hintE, hintN) = (true, easting, northing);
 		else if (marked.Count == 0)
 			throw new InvalidDataException("Give a reference position or mark the facade building.");
 
@@ -162,6 +169,9 @@ public static class FacadeAlignment
 		if (bestRun == null)
 			throw new InvalidDataException("No wall faces the given direction within 60 degrees.");
 
+		var fromScan = false;
+		foreach (var w in bestRun.Members) fromScan |= datasets[walls[w].Dataset].Report?.Reconstruction != null;
+
 		double ue = 0, un = 0, s0 = 0, start = 0, end = 0;
 		var span = new List<int>();
 		for (int pass = 0; pass < 2; ++pass)
@@ -181,7 +191,9 @@ public static class FacadeAlignment
 				if (Math.Min(b, s0 + width) - Math.Max(a, s0) > 0.0) span.Add(w);
 			}
 			if (span.Count == 0) span.AddRange(bestRun.Members);
-			if (pass == 0) Plane(walls, span, out bestE, out bestN, out bestD);
+			if (pass > 0) break;
+			Plane(walls, span, out bestE, out bestN, out bestD);
+			if (fromScan) AlongSurface(datasets, walls, span, ue, un, s0, width, ref bestE, ref bestN, out bestD);
 		}
 
 		var ground = double.MaxValue;
@@ -203,7 +215,7 @@ public static class FacadeAlignment
 		foreach (var (key, area) in areas)
 			if (area > ownerArea) { ownerArea = area; owner = key; }
 
-		var facingUncertainty = FacingError(datasets, walls, span, ue, un, s0, width);
+		var facingUncertainty = FacingError(datasets, walls, span, ue, un, s0, width, fromScan);
 		var (wallTop, target) = Target(datasets, walls, bestRun, ue, un, s0, width);
 		var (street, streetSpread) = Street(terrain, ue, un, bestE, bestN, bestD, s0, width);
 		var height = street ?? ground;
@@ -267,9 +279,10 @@ public static class FacadeAlignment
 
 	/// <summary>
 	/// How far the wall's direction can be trusted, degrees: what leaving out a fifth of the wall at a time changes, and
-	/// how far the direction the surfaces face differs from the line they stand on.
+	/// how far the direction the surfaces face differs from the line they stand on. On a scan the wall was fitted to that
+	/// line, so only the first counts, for the line.
 	/// </summary>
-	static double FacingError(IReadOnlyList<EnvironmentDataset> datasets, List<Wall> walls, List<int> span, double ue, double un, double start, double width)
+	static double FacingError(IReadOnlyList<EnvironmentDataset> datasets, List<Wall> walls, List<int> span, double ue, double un, double start, double width, bool fromScan)
 	{
 		const int Parts = 5;
 		//sums per part: weighted normal, and the moments of a line through the offsets
@@ -291,7 +304,15 @@ public static class FacadeAlignment
 		}
 		double total = sums[Parts, 0];
 		if (!(total > 0)) return 0;
-		var mean = sums[Parts, 1] / total;
+		var mean = fromScan ? Turn(-1) : sums[Parts, 1] / total;
+
+		//offsets that grow along the wall mean it is turned the other way than its normals say
+		double Turn(int without)
+		{
+			double Sum(int k) => sums[Parts, k] - (without < 0 ? 0 : sums[without, k]);
+			double area = Sum(0), spread = Sum(4) / area - Math.Pow(Sum(2) / area, 2);
+			return Math.Atan(spread > 0.01 ? (Sum(5) / area - Sum(2) * Sum(3) / (area * area)) / spread : 0.0);
+		}
 
 		double variance = 0;
 		int used = 0;
@@ -299,16 +320,13 @@ public static class FacadeAlignment
 		{
 			var rest = total - sums[i, 0];
 			if (sums[i, 0] <= 0 || rest <= 0) continue;
-			var change = (sums[Parts, 1] - sums[i, 1]) / rest - mean;
+			var change = (fromScan ? Turn(i) : (sums[Parts, 1] - sums[i, 1]) / rest) - mean;
 			variance += change * change;
 			++used;
 		}
 		if (used > 1) variance *= (used - 1.0) / used;
 
-		//offsets that grow along the wall mean it is turned the other way than its normals say
-		var spread = sums[Parts, 4] / total - Math.Pow(sums[Parts, 2] / total, 2);
-		var slope = spread > 0.01 ? (sums[Parts, 5] / total - sums[Parts, 2] * sums[Parts, 3] / (total * total)) / spread : 0.0;
-		var differs = Math.Atan(slope) + mean;
+		var differs = fromScan ? 0 : Turn(-1) + mean;
 		return Math.Sqrt(variance + differs * differs) * 180.0 / Math.PI;
 	}
 
@@ -428,6 +446,50 @@ public static class FacadeAlignment
 		d = 0;
 		foreach (var m in members) d += (walls[m].CE * ne + walls[m].CN * nn) * walls[m].Area;
 		d /= area;
+	}
+
+	/// <summary>
+	/// Turns the plane into the line the surfaces stand on, over the model's width: <paramref name="width"/> metres from
+	/// <paramref name="start"/> on, along the direction (<paramref name="re"/>, <paramref name="rn"/>).
+	/// </summary>
+	/// <remarks>
+	/// A front steps in and out by centimetres. A city model draws every step, and its walls face the way the front does. A
+	/// scan joins the steps to longer walls, whose own directions follow the steps they happen to cover: on FAV11 0.6
+	/// degrees off, where the line through them is within 0.03 on simulated scans and 0.23 on a real one.
+	/// </remarks>
+	static void AlongSurface(IReadOnlyList<EnvironmentDataset> datasets, List<Wall> walls, List<int> span, double re, double rn, double start, double width, ref double ne, ref double nn, out double d)
+	{
+		double ue = -nn, un = ne;
+		//offsets are taken from the middle of the first wall, or the squares would lose their digits
+		double e0 = walls[span[0]].CE, n0 = walls[span[0]].CN;
+		double area = 0, x = 0, y = 0, xx = 0, xy = 0;
+		foreach (var w in span)
+		{
+			var wall = walls[w];
+			var ds = datasets[wall.Dataset];
+			var middle = wall.CE * re + wall.CN * rn;
+			if (middle < start || middle > start + width) continue;
+			double sx = 0, sy = 0, sxx = 0, sxy = 0;
+			for (int k = 0; k < 3; ++k)
+			{
+				var v = 3 * ds.Indices[wall.First + k];
+				double de = ds.Positions[v] - e0, dn = ds.Positions[v + 1] - n0;
+				double along = de * ue + dn * un, off = de * ne + dn * nn;
+				sx += along; sy += off; sxx += along * along; sxy += along * off;
+			}
+			area += wall.Area;
+			x += wall.Area * sx / 3; y += wall.Area * sy / 3;
+			xx += wall.Area * (sxx + sx * sx) / 12; xy += wall.Area * (sxy + sx * sy) / 12;
+		}
+		var spread = xx / area - x / area * (x / area);
+		//a wall of a metre says nothing about its direction
+		if (spread > 1)
+		{
+			var turn = Math.Atan((xy / area - x / area * (y / area)) / spread);
+			double cos = Math.Cos(turn), sin = Math.Sin(turn);
+			(ne, nn) = (cos * ne - sin * ue, cos * nn - sin * un);
+		}
+		d = area > 0 ? (e0 + (x * ue + y * un) / area) * ne + (n0 + (x * un - y * ue) / area) * nn : e0 * ne + n0 * nn;
 	}
 
 	static List<Run> Runs(IReadOnlyList<EnvironmentDataset> datasets, List<Wall> walls)

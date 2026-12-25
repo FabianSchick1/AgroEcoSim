@@ -1,3 +1,4 @@
+using System.Globalization;
 using Agro.Collisions;
 using System.Diagnostics;
 using System.Numerics;
@@ -24,6 +25,55 @@ internal class Program
         [Option("sheet-distance-selftest", Required = false, HelpText =
             "Compare the soft engine's sampled blade-to-blade distance against the exact query on random blade pairs, and exit.")]
         public bool SheetDistanceSelfTest { get; set; }
+
+        [Option("reconstruct", Required = false, HelpText =
+            "Turn a scan (LAS, LAZ, PLY or text; optionally photos with cameras.txt and images.txt) into buildings, trees and ground, and exit.")]
+        public IEnumerable<string> Reconstruct { get; set; } = [];
+
+        [Option("city", Required = false, HelpText = "For --reconstruct: CityGML files of the scan's surroundings.")]
+        public IEnumerable<string> City { get; set; } = [];
+
+        [Option("output", Required = false, Default = "scan.agrecon", HelpText = "For --reconstruct: the file to write.")]
+        public string Output { get; set; } = "";
+
+        [Option("extent", Required = false, HelpText = "For --reconstruct: min easting, min northing, max easting, max northing.")]
+        public string? Extent { get; set; }
+
+        [Option("focus", Required = false, HelpText = "For --reconstruct: easting, northing of the point that needs most detail.")]
+        public string? Focus { get; set; }
+
+        [Option("crs", Required = false, HelpText = "For --reconstruct: the scan's coordinate system, when its files do not name it.")]
+        public string? Crs { get; set; }
+
+        [Option("reconstruction-selftest", Required = false, HelpText =
+            "Scan an artificial town, reconstruct it and compare the two, and exit.")]
+        public bool ReconstructionSelfTest { get; set; }
+    }
+
+    static int Reconstruct(Options options)
+    {
+        try
+        {
+            var files = ScanFiles.Of(options.Reconstruct.Select(path => (Path.GetFileName(path), path)));
+            var city = options.City.Select(path => EnvironmentFormats.Parse(File.ReadAllBytes(path), "", Path.GetFileName(path), "buildings").Build(new())).ToArray();
+            var focus = options.Focus?.Split(',').Select(v => double.Parse(v, CultureInfo.InvariantCulture)).ToArray();
+            var watch = Stopwatch.StartNew();
+            var last = "";
+            var (file, report) = Reconstructor.Run(files, new() { Extent = EnvironmentFormats.ParseExtent(options.Extent), Focus = focus, Crs = options.Crs }, city, (stage, share) =>
+            {
+                if (stage != last) Console.WriteLine($"{watch.Elapsed.TotalSeconds,6:F1} s  {last = stage}");
+            });
+            File.WriteAllBytes(options.Output, file);
+            Console.WriteLine(ReconstructionSource.Describe(report));
+            Console.WriteLine($"{options.Output}: {file.Length / 1e6:F1} MB, SHA-256 {Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(file)).ToLowerInvariant()}");
+            Console.WriteLine($"{watch.Elapsed.TotalSeconds:F0} s, {Process.GetCurrentProcess().PeakWorkingSet64 / 1e9:F1} GB at most");
+            return 0;
+        }
+        catch (Exception e) when (e is InvalidDataException or IOException or FormatException)
+        {
+            Console.Error.WriteLine(e.Message);
+            return 1;
+        }
     }
 
     /// <summary>
@@ -178,6 +228,8 @@ internal class Program
         {
         if (options.CheckpointSelfTest) { exitCode = CheckpointSelfTest(); return; }
         if (options.SheetDistanceSelfTest) { exitCode = SheetDistanceSelfTest(); return; }
+        if (options.ReconstructionSelfTest) { exitCode = ReconstructionSelfTest.Run(); return; }
+        if (options.Reconstruct.Any()) { exitCode = Reconstruct(options); return; }
 
         AgroWorld world;
         if (options.ImportFile != null)

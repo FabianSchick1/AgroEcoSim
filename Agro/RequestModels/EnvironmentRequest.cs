@@ -86,7 +86,15 @@ public class EnvironmentLayerRequest
     //Heights come from these datasets at build time rather than being baked in at upload: trees
     //dropped before the terrain move onto it when it arrives, and a stored request still rebuilds
     //exactly the heights it ran with because it names the ground it stood on.
+    //A file with several kinds of layers is named with the one that is meant: "<hash>:terrain".
     public string[]? Ground { get; set; }
+
+    ///<summary>The dataset and the kind of layer an entry of <see cref="Ground"/> names.</summary>
+    public static (string Hash, string? Kind) SplitGround(string entry)
+    {
+        var colon = entry.IndexOf(':');
+        return colon < 0 ? (entry, null) : (entry[..colon], entry[(colon + 1)..]);
+    }
 
     ///<summary>
     ///Where a dataset without coordinates of its own belongs, as the alignment found it or its frame file

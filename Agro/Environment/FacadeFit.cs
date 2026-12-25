@@ -93,7 +93,8 @@ public static class FacadeFit
 					var wall = FacadeAlignment.Align(datasets, new()
 					{
 						Facade = new() { MinX = box[0] * unit, MaxX = box[3] * unit }, Hashes = where.Hashes,
-						Latitude = where.Latitude, Longitude = where.Longitude, Facing = where.Facing, Buildings = where.Buildings,
+						Latitude = where.Latitude, Longitude = where.Longitude, Easting = where.Easting, Northing = where.Northing,
+						Facing = where.Facing, Buildings = where.Buildings,
 					});
 					checkedWall = true;
 					if (width * unit > FacadeAlignment.MaxSizeFactor * wall.WallLength || top * unit > FacadeAlignment.MaxSizeFactor * wall.WallTop) continue;

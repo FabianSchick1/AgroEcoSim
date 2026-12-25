@@ -102,7 +102,7 @@ public static class DatasetController
                 foreach (var building in request.Buildings ?? [])
                     if (layers.TryGet(new EnvironmentLayerKey(building, Crs: request.Crs), out var entry)) reference.Add(entry.Dataset);
                 foreach (var terrain in request.Terrain ?? [])
-                    if (layers.TryGet(new EnvironmentLayerKey(terrain, request.Extent, null, request.Crs), out var entry)) reference.Add(entry.Dataset);
+                    if (layers.TryGet(new EnvironmentLayerKey(terrain, request.Extent, null, request.Crs, "terrain"), out var entry)) reference.Add(entry.Dataset);
 
                 var result = LayerRegistration.Align(mesh, declared, reference);
                 Console.WriteLine($"Aligned '{mesh.Name}' ({hash[..Math.Min(12, hash.Length)]}): {result.State}. {result.Message}");
@@ -167,7 +167,7 @@ public static class DatasetController
     {
         var result = new List<EnvironmentDataset>();
         foreach (var hash in where?.Hashes ?? [])
-            if (layers.TryGet(hash, out var entry)) result.Add(entry.Dataset);
+            if (layers.TryGet(new EnvironmentLayerKey(hash, Crs: where?.Crs), out var entry)) result.Add(entry.Dataset);
         return result;
     }
 

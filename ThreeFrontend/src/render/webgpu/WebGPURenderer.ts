@@ -1007,6 +1007,9 @@ export class WebGPURenderer implements IViewportRenderer {
 
     private obstacleIndexVersions = new Map<number, number>();
 
+    /** The vertex colours the atlas holds, by obstacle. */
+    private readonly colorRevisions = new WeakMap<object, number>();
+
     private appendObstacles(list: InstanceList) {
         const mapping = this.obstacleMapping;
         for (const obstacle of appstate.obstacles.peek()) {
@@ -1086,6 +1089,10 @@ export class WebGPURenderer implements IViewportRenderer {
                 if (o.vertexAlbedo) {
                     inst.color = { r: 1, g: 1, b: 1 };
                     inst.flags |= IFlags.VertexColors;
+                    if ((this.colorRevisions.get(obstacle) ?? 0) !== o.colorRevision) {
+                        this.atlas?.refreshVertexColors(inst.geom);
+                        this.colorRevisions.set(obstacle, o.colorRevision);
+                    }
                 }
                 if (layout) {
                     inst.indexRange = { first: 0, count: layout.contextCount + layout.measuredCount };

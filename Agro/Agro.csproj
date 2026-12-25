@@ -11,6 +11,10 @@
     <PackageReference Include="CommandLineParser" Version="2.9.1" />
     <PackageReference Include="SolarCalculator" Version="3.1.0" />
     <PackageReference Include="TimeZoneConverter" Version="6.0.1" />
+    <!--Photos of a scan. Unlicense or MIT.-->
+    <PackageReference Include="StbImageSharp" Version="2.30.16" />
+    <!--Decodes LAZ. LGPL-2.1, a port of the official LASzip. Altemiq.IO.Las.Compression 1.5.0 (MIT) returns wrong colours for point format 7.-->
+    <PackageReference Include="Unofficial.laszip.netstandard" Version="5.6.8" />
   </ItemGroup>
 
   <PropertyGroup>

@@ -13,6 +13,8 @@ See also `AGENTS.md` (especially the **Environment layers: imported surroundings
 
 ### Primary Task (Highest Priority): Multi-Modal Dataset Alignment & Fitting
 
+**Current status**: Implemented and committed (`4247200`, December 2026). The requirements it was built to:
+
 1. **Unified Coordinate System & Scale**:
    - All imported datasets must be aligned/fitted into a **single consistent coordinate system** so they match in **position, orientation, and size (scale)**.
    - Must support not only the currently integrated GIS formats (CityGML, GeoJSON, DXF TIN, Shapefile ZIP), but also **additional modalities** such as **point clouds**, **point cloud reconstructions**, and **arbitrary triangle meshes**.
@@ -29,8 +31,11 @@ See also `AGENTS.md` (especially the **Environment layers: imported surroundings
 ### Side Task (Secondary): High-Quality City LiDAR Reconstruction
 
 - Develop a **high-quality 3D surface reconstruction pipeline for LiDAR scans of the city**.
-- **Current status**: Waiting for the LiDAR dataset (not yet available).
-- Key requirements when data arrives:
+- **Current status**: Implemented (December 2026), **not committed yet**. A point cloud, with or without photos, becomes buildings, trees and ground
+  that can be used instead of the city's data. Plan and decisions: [reconstruction-plan.md](reconstruction-plan.md). How it
+  works and what was measured: `AGENTS.md`, "Buildings, trees and ground from a scan".
+- So far it is tested on synthetic scans and on points sampled from the city mesh `E2500_N339500`. What is left is in section 3.
+- Requirements it was built to:
   - Must integrate cleanly into the unified coordinate system and alignment pipeline from the Primary Task.
   - Must respect GreenFDT's downstream consumers:
     - **Solar irradiance / shading (`Agro/Irradiance/CpuLightSolver.cs`)**: clean geometry with consistent outward normals (for one-sided occlusion and `ObstacleLightMeter`), BVH-friendly triangle count.
@@ -51,7 +56,7 @@ A substantial foundation for georeferenced environment layers and rigid facade a
   Subtraction of the origin happens in `double` precision before conversion to `float` (crucial because Gauss-Krüger / UTM coordinates are $10^5\text{–}10^7\text{ m}$).
 - **Buildings as the metric/compass yardstick**: Surrounding buildings define the reference coordinate frame; when aligning a facade, the **facade keeps its local axes** (`+X` along wall, `+Z` outward, `Y = 0` street level) and the **surroundings + sun azimuth rotate/translate to match it** (`GeoReferenceRequest.Rotation` + `AzimuthBase`).
 - **Obstacle categories (`AgentsSystem/IObstacle.cs` & `ThreeFrontend/src/helpers/ObstacleCategory.ts`)**:
-  `Generic = 0, Building, Facade, Tree, Road, Surface, Terrain` (wire order—append only, never reorder).
+  `Generic = 0, Building, Facade, Tree, Road, Surface, Terrain, Reconstruction` (wire order—append only, never reorder).
 
 ### Existing Key Files
 
@@ -59,45 +64,52 @@ A substantial foundation for georeferenced environment layers and rigid facade a
 | --- | --- | --- |
 | **Environment sources & parsing** | `Agro/Environment/EnvironmentSource.cs`, `CityGmlReader.cs`, `PolygonTriangulator.cs`, `TreeCatalogSource.cs`, `TerrainTinSource.cs`, `FmzkSource.cs` | Auto-detects & parses Vienna CityGML buildings, Baumkataster GeoJSON trees, DXF `3DFACE` TIN terrain, and FMZK Shapefile ZIP (roads + surfaces). |
 | **Dataset & scene placement** | `Agro/Environment/EnvironmentDataset.cs`, `GroundModel.cs`, `GeoProjection.cs`, `EnvironmentLayerSerializer.cs` | Stores double-precision vertices, computes anchor/envelope, projects between EPSG 31254–31259 / 25832–25833 / 32632–32633 and WGS84, grounds trees/roads on TIN or building plinths, serializes anchor-relative float blobs. |
-| **Facade alignment** | `Agro/Environment/FacadeAlignment.cs`, `ThreeFrontend/src/helpers/FacadeAlignment.ts` | `POST /simulation/environment/align`: finds vertical CityGML wall runs near a WGS84 reference (`fav11_site_reference.json`) or marked facade buildings, aligns wall plane + rotation + horizontal position + ground height. Rigid only (no scaling). |
-| **Facade OBJ & soil import** | `AgroServer/Services/TerrainBuffer.cs`, `Agro/SoilFormationsList.cs`, `ThreeFrontend/src/components/hud/FieldModelUpload.tsx`, `ThreeFrontend/src/helpers/ObjParser.ts` | Uploads facade `.obj` to `POST /simulation/terrain`, converts coordinates via hardcoded `RH_rightPX_upPZ` and `scale = 1f`, splits soil trays (`*_S<digit>`) from facade obstacles (`ObstacleCategory.Facade`). |
+| **Facade alignment** | `Agro/Environment/FacadeAlignment.cs`, `ThreeFrontend/src/helpers/FacadeAlignment.ts` | `POST /simulation/environment/align`: finds vertical CityGML wall runs near a WGS84 reference (`fav11_site_reference.json`) or marked facade buildings, aligns wall plane + rotation + horizontal position + ground height. Works on the buildings of a scan as well. `FacadeFit.cs` finds the model's unit and up axis, and one uniform factor to fit its wall. `LayerCutout.cs` takes the model's box out of the buildings. |
+| **Placing other data** | `Agro/Environment/LayerPlacement.cs`, `FrameDocument.cs`, `Registration/`, `Meshes/` | Reads `.glb`/`.gltf`, `.obj`, `.ply`, `.stl`. Every layer can carry a placement of its own, from a frame file or found by shape on the buildings. Poor fits are refused. |
+| **Reconstruction of scans** | `Agro/Environment/Reconstruction/`, `AgroServer/Services/ScanStore.cs`, `ReconstructionRunner.cs`, `AgroServer/Controllers/Reconstructions.cs`, `ThreeFrontend/src/components/hud/ScanSection.tsx`, `ThreeFrontend/src/helpers/Scans.ts`, `LayerSources.ts` | Turns point clouds (`.las`, `.laz`, `.ply`, text) into a building, a tree and a terrain layer, as a background job or with `Agro --reconstruct`. The Environment tab switches between scan and city data per category. |
+| **Facade OBJ & soil import** | `AgroServer/Services/TerrainBuffer.cs`, `Agro/SoilFormationsList.cs`, `ThreeFrontend/src/components/hud/FieldModelUpload.tsx`, `ThreeFrontend/src/helpers/ObjParser.ts` | Uploads facade `.obj` to `POST /simulation/terrain`, converts coordinates with the model's `FieldModelFrame` (unit, up axis, fit; the seeds use the same), splits soil trays (`*_S<digit>`) from facade obstacles (`ObstacleCategory.Facade`). |
 | **Server caching & API** | `AgroServer/Services/EnvironmentBuffer.cs`, `AgroServer/Controllers/Simulation.cs`, `AgroServer/Services/RunStore.cs`, `Agro/RequestModels/EnvironmentRequest.cs`, `Agro/Initialize.cs` | Content-addressed upload (`POST /simulation/environment`), stored in `runstore/models/<sha>.env.gz`, 512 MB LRU parsed cache, `GET /environment/{hash}` & `/report`, refuses runs with missing simulated datasets. |
 | **Frontend state & UI** | `ThreeFrontend/src/components/hud/Environment.tsx`, `ThreeFrontend/src/helpers/EnvironmentLayer.ts`, `ThreeFrontend/src/appstate.ts` | Environment tab with per-category drop zones, show/sim/facade toggles, Georeference panel, site-reference JSON loader, Align button, and alignment/plinth diagnostics. |
 
 ---
 
-## 3. Gap Analysis: What Is Missing or Suboptimal for This Task
+## 3. What Is Left
 
-Future agents should focus on the following architectural gaps between the existing Vienna-specific baseline and the full task requirements:
+The gaps this section used to list (no scaling, no transform per layer, only four formats, no registration, slow search for
+walls, layers lost on reload) are closed. `AGENTS.md` describes the solutions.
 
-1. **No Scale / Unit Fitting Anywhere (Critical Gap)**:
-   - `SoilFormationsList` hardcodes `scale = 1f` at every call site (`Agro/Initialize.cs`, `AgroServer/Controllers/Simulation.cs`, `AgroServer/Hubs/Simulation.cs`).
-   - `FacadeAlignment` performs **rigid alignment only**—it cannot rescale a facade `.obj` (whether due to unit mismatch like mm/cm vs. m, or fitting facade dimensions to a target building wall's width/height).
-   - Seed coordinates (`uploadSeedsDistribution` in `ThreeFrontend/src/appstate.ts`) are converted assuming `scale = 1` and `RH_rightPX_upPZ`; any facade scale/transform must transform seeds and soil trays consistently.
-   - `TerrainTinSource` ignores units and has no per-layer scale override.
+### Reconstruction
 
-2. **No Per-Layer Transform (Only One Global `GeoReferenceRequest`)**:
-   - Currently, all environment datasets are assumed to already share exact metric coordinates and vertical datum with the buildings.
-   - Non-georeferenced or independently scanned datasets (triangle meshes, photogrammetry, LiDAR point clouds/reconstructions) need a **per-layer transform** (translation, rotation, uniform/non-uniform scale, axis/handedness mapping, vertical datum offset) stored on `EnvironmentLayerRequest` and applied consistently in both `BuildObstacles` and the frontend model matrix.
+1. **Calibrate on the real scan** (step 7 of [reconstruction-plan.md](reconstruction-plan.md)). Its format, density, coordinates and
+   camera positions are still unknown.
+2. **Targets missed on synthetic scans**:
 
-3. **Rigid Facade Alignment Assumptions & Scalability**:
-   - `facadeShape` assumes the `.obj` already faces `+Z` (`nz / length > 0.95`) and `TerrainBuffer` hardcodes `RH_rightPX_upPZ`. Arbitrary `.obj` models may have different up/front axes.
-   - Vertical placement (`OriginH`) assumes `Y = 0` in the `.obj` equals the lowest CityGML wall vertex (no alignment against eaves/roof height, floor levels, or terrain TIN).
-   - No 3D geometric registration (e.g., coarse alignment + ICP / point-to-plane / correspondence-based fitting) for datasets without `site_reference.json` or for non-planar/L-shaped facades.
-   - `FacadeAlignment.Runs` uses an $O(N^2)$ pairwise loop over wall triangles—acceptable for LOD2 CityGML (~hundreds of triangles), but will stall on dense reconstructed LiDAR/photogrammetry meshes (100k+ triangles). Needs spatial hashing / BVH acceleration.
-   - Manual adjustment in the UI currently exposes raw global Easting/Northing/Height/Rotation rather than local facade-relative controls (along-wall shift, depth offset, height offset, scale, orientation) or interactive landmark picking.
+   | | Reached | Target |
+   | --- | --- | --- |
+   | Seen walls within 10 cm, from above | 92 % | 95 % |
+   | Trees within 0.5 m of their place, from above | 76 % | all |
+   | Trees found, from the street only | 87 % | 90 % |
 
-4. **Limited Modality & Format Support**:
-   - `EnvironmentFormats.Detect` only handles 4 specific formats (CityGML, Vienna Baumkataster GeoJSON, DXF `3DFACE`, Vienna FMZK Shapefile ZIP).
-   - Missing generic **triangle mesh** environment importers (`.obj`, `.ply`, `.glb`/`.gltf`, `.stl`).
-   - Missing **point cloud** importers (`.las`/`.laz`, `.ply`, `.e57`, `.xyz`) and optional point-cloud preview rendering in WebGL/WebGPU.
-   - `GeoProjection.cs` only supports 10 hardcoded EPSG codes (Austrian GK + UTM 32N/33N), and Shapefile `.prj` / vertical datum metadata are not parsed.
-   - HTTP upload limit is 256 MB (`AgroServer/Controllers/Simulation.cs`), which raw city LiDAR files can easily exceed.
+3. **Checks not done yet**: the .NET 10 build; restarting the server during a reconstruction; the last step of
+   `environmentlayers.mjs` (a stored run brings its layers back; set `BACKEND=localhost:7215`); the whole of `cityscan.mjs` on
+   both renderers since the last change to `TreeBuilder` (WebGPU passed completely before it, and WebGL passed the parts scan,
+   source, run and reload after it).
+4. **Commit** the reconstruction.
 
-5. **Split Upload UX & Asset Reuse ("Loaded Once via UI")**:
-   - Environment layers upload via `POST /simulation/environment` (content-addressed in `runstore/models/`), whereas the facade `.obj` uploads via the Terrain tab -> `POST /simulation/terrain` (`TerrainBuffer`, 5-minute single-use cache + SignalR).
-   - Reloading the browser loses the loaded layer list unless restored from a run or exported session; a lightweight UI listing of already-uploaded server assets (or automatic workspace persistence) may be useful for true "load once" ergonomics.
-   - Currently, buildings must be uploaded before any other environment layer (trees/terrain/roads) because `buildingExtent()` gates uploads.
+### Limits worth knowing
+
+- `GeoProjection.cs` knows ten EPSG codes (Austrian Gauss-Krüger, UTM 32N and 33N).
+- Point clouds are not drawn themselves, only what was made of them. `.e57` files are not read.
+- A facade is aligned to one straight wall. L-shaped models are not handled.
+- Reconstructed meshes above one million triangles are placed but not drawn. Somebody else adds that renderer.
+
+### Older faults found on the way, not fixed
+
+- `Agro/Irradiance/ObstacleLightMeter.cs:328` tests the first obstacle's name for every obstacle. The filter for the leaf
+  area index therefore selects all of them or none.
+- WebGL still images with supersampling come out too dark (`ThreeRenderer.renderToPixels`). WebGPU is not affected.
+- Twelve unit tests (`decodeBench`, `decodeParity`, `historyRetention`, `sceneCache`) need `/home/ubuntu/agro-fixture/session.json`
+  and fail on every machine without it.
 
 ---
 
@@ -106,8 +118,8 @@ Future agents should focus on the following architectural gaps between the exist
 *(Answered by Nikolas, December 2026. The implementation is described in `AGENTS.md`, from "Aligning the facade model to the buildings" on.)*
 
 - [x] **Facade `.obj` scaling semantics**: Convert units automatically, then show the remaining difference in size. One uniform factor fits the model to its wall, only when it is switched on. Seeds and soil always move with the facade; plants stay in real metres.
-- [x] **Incoming datasets & modalities**: Triangle meshes first (`.glb`/`.gltf`, `.obj`, `.ply`, `.stl`), with or without a file that says where they belong. Point clouds and rasters come later: they have to supply points with normals and use the same alignment.
+- [x] **Incoming datasets & modalities**: Triangle meshes first (`.glb`/`.gltf`, `.obj`, `.ply`, `.stl`), with or without a file that says where they belong. Point clouds are now read by the reconstruction. Rasters are not supported.
 - [x] **Alignment UX**: Automatic only, with a quality report. Poor fits are refused. No sliders and no point picking.
 - [x] **"Loaded once via UI" lifecycle**: Uploaded files stay on the server and are listed in the Environment tab. The browser restores its scene after a reload.
 - [x] **City scan and other reconstructions**: Imported and aligned, but not used yet. Somebody else adds the rendering, in full resolution; `AGENTS.md` lists what is ready for it.
-- [ ] **LiDAR reconstruction execution model**: Still open. Offline preprocessing pipeline (e.g., Python/C++ outputting meshes uploaded via UI) vs. integrated backend service, and primary target use (rendering + solar shading vs. near-facade plant collision).
+- [x] **LiDAR reconstruction execution model**: In the server, in C#, as a background job started from the Environment tab. The same code runs from the command line. The result is an alternative source for buildings, trees and ground, used for light, collision, drawing and facade alignment. A detailed surface mesh stays possible as a later second method.

@@ -105,6 +105,13 @@ var environmentBufferService = new EnvironmentBuffer(runStoreService);
 if (long.TryParse(builder.Configuration["EnvironmentCacheBytes"], out var environmentCacheBytes) && environmentCacheBytes > 0)
     environmentBufferService.CacheBytes = environmentCacheBytes;
 builder.Services.AddSingleton<IEnvironmentBuffer>(environmentBufferService);
+//Scans are uploaded to a store of their own and reconstructed in the background. Their results are ordinary datasets.
+var scanStoreService = new ScanStore(Path.Combine(runStoreRoot, "scans"));
+if (long.TryParse(builder.Configuration["ScanStoreBytes"], out var scanBytes) && scanBytes > 0)
+    scanStoreService.Budget = scanBytes;
+var reconstructionService = new ReconstructionRunner(scanStoreService, environmentBufferService, runStoreService);
+if (int.TryParse(builder.Configuration["ReconstructionCores"], out var reconstructionCores) && reconstructionCores > 0)
+    reconstructionService.Cores = reconstructionCores;
 //Resolved through DI rather than constructed here: it needs IHubContext, which only exists
 //after the app is built.
 builder.Services.AddSingleton<ISimulationRunner, SimulationRunner>();
@@ -128,11 +135,13 @@ var app = builder.Build();
 //stops NEW maintenance work; closing the database there would fail the requests still reading it.
 //ApplicationStopped fires once the web server has drained, which is when the database can go.
 app.Lifetime.ApplicationStopping.Register(() => runStoreService.BeginShutdown());
+app.Lifetime.ApplicationStopping.Register(reconstructionService.Dispose);
 app.Lifetime.ApplicationStopped.Register(() => runStoreService.Dispose());
 //Started here rather than in the constructor: the first sweep enforces the budgets, and those are
 //configured above, after the store exists.
 runStoreService.StartMaintenance();
 app.UseCors(Origins);
 app.MapHub<SimulationHub>("/SimSocket").RequireCors(Origins);
-SimulationController.Map(app.MapGroup("/Simulation"), app.Configuration, simulationUploeadService, terainBufferService, seedsBufferService, runStoreService, environmentBufferService);
+SimulationController.Map(app.MapGroup("/Simulation"), app.Configuration, simulationUploeadService, terainBufferService, seedsBufferService, runStoreService, environmentBufferService,
+    scanStoreService, reconstructionService);
 app.Run();

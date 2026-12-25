@@ -6,6 +6,9 @@ import {
     EnvironmentLayer, EnvironmentObject, GeoReference, LayerAlignment, ObstacleCategory, categoryLabels, categoryOfKind, epsgOf,
 } from "../../helpers/EnvironmentLayer";
 import { MAX_FIT, MIN_FIT, unitName } from "../../helpers/FieldModel";
+import { LayerOrigin, activeOrigin, isShared, loadedOrigins, originOf } from "../../helpers/LayerSources";
+import { ScanSection } from "./ScanSection";
+import { isWorking } from "../../helpers/Scans";
 
 /**
  * Everything in the scene that is not a plant or its soil: the imported surroundings, the facade
@@ -99,14 +102,35 @@ function CategorySwitches(props: { category: ObstacleCategory }) {
     </>;
 }
 
+/** The source that is used for a category, as the interface shows it. */
+function usedOrigin(category: ObstacleCategory): LayerOrigin {
+    return isShared(category) ? activeOrigin(appstate.layers.value, category, appstate.layerSources[category].chosen.value) : 'city';
+}
+
+/** Chooses between the city's data and a scan, while both are loaded. */
+function SourceSwitch(props: { category: ObstacleCategory }) {
+    const { category } = props;
+    if (!isShared(category) || loadedOrigins(appstate.layers.value, category).length < 2) return <></>;
+    const used = usedOrigin(category);
+    const choice = (origin: LayerOrigin, label: string) => <label><input type="radio" name={`source-${category}`} value={origin} checked={used === origin}
+        onChange={() => appstate.chooseSource(category, origin)} />{label}</label>;
+    return <div class="envRow" data-source={used} title="Both show the same things, so only one of them is simulated. Roads, trees and the facade follow it.">
+        <span>use</span>{choice('city', 'City data')}{choice('scan', 'Scan')}
+        <label title="Draws the source that is not used as well, for comparison."><input type="checkbox" name={`both-${category}`} checked={appstate.layerSources[category].both.value}
+            onChange={e => appstate.showBothSources(category, e.currentTarget.checked)} />show both</label>
+    </div>;
+}
+
 function CategorySection(props: { category: ObstacleCategory; open?: boolean }) {
     const { category } = props;
+    const used = usedOrigin(category);
     const layers = appstate.layers.value.filter(layer => layer.category === category);
-    const objects = layers.reduce((n, layer) => n + layer.objects.length, 0);
+    const objects = layers.reduce((n, layer) => n + (isShared(category) && originOf(layer) !== used ? 0 : layer.objects.length), 0);
     return <Section id={`category-${category}`} open={props.open} title={categoryLabels[category]}
         summary={layers.length > 0 ? `${objects.toLocaleString()} objects` : 'none'}
         switches={<CategorySwitches category={category} />}>
         <Drop category={category} />
+        <SourceSwitch category={category} />
         {layers.map(layer => <LayerCard key={layer.uid} layer={layer} />)}
     </Section>;
 }
@@ -114,6 +138,7 @@ function CategorySection(props: { category: ObstacleCategory; open?: boolean }) 
 function ReportLine(props: { layer: EnvironmentLayer }) {
     const report = props.layer.report.value;
     if (!report) return <></>;
+    if (props.layer.isScan && props.layer.category !== ObstacleCategory.Terrain) return <></>;
     if (props.layer.category === ObstacleCategory.Tree)
         return <div class="envFacts" title="Where each tree's base height came from: the terrain where it covers the tree, otherwise the nearest building plinth.">
             on terrain {report.onTerrain} · on building plinths {report.onBuildings}{report.onNothing > 0 ? ` · on nothing ${report.onNothing}` : ''}{report.unknownSize > 0 ? ` · ${report.unknownSize} of unknown size` : ''}
@@ -168,7 +193,7 @@ function PlacementReport(props: { layer: EnvironmentLayer }) {
 function objectFacts(layer: EnvironmentLayer, info: EnvironmentObject['info']) {
     switch (layer.category) {
         case ObstacleCategory.Terrain: return `relief ${info.height.toFixed(1)} m`;
-        case ObstacleCategory.Tree: return `${info.height.toFixed(1)} m · ${info.roofType}`;
+        case ObstacleCategory.Tree: return `${info.height.toFixed(1)} m${info.roofType ? ` · ${info.roofType}` : ''}`;
         case ObstacleCategory.Road:
         case ObstacleCategory.Surface: return `${info.parts} polygon${info.parts === 1 ? '' : 's'}`;
         default: return `${info.height.toFixed(1)} m`;
@@ -233,6 +258,7 @@ function LayerCard(props: { layer: EnvironmentLayer }) {
     const simulated = layer.objects.reduce((n, o) => n + (o.simulate.peek() ? 1 : 0), 0);
     const hidden = layer.objects.reduce((n, o) => n + (o.visible.peek() ? 0 : 1), 0);
     const facades = layer.objects.filter(o => o.facade.peek()).map(o => o.info.id);
+    const used = !isShared(layer.category) || originOf(layer) === usedOrigin(layer.category);
     const setAll = (apply: (o: EnvironmentObject) => void) => { matches.forEach(apply); layer.touch(); };
 
     if (layer.isMissing)
@@ -259,7 +285,7 @@ function LayerCard(props: { layer: EnvironmentLayer }) {
             <button title="Remove this layer from the scene." onClick={() => appstate.removeLayer(layer)}>x</button>
         </div>
         <div class="envFacts">
-            {layer.objects.length} objects · {!appstate.categorySwitches[layer.category].simulate.value ? 'not simulated (category off)' : layer.simulate.value ? `${simulated} simulated` : 'not simulated'}{hidden > 0 ? ` · ${hidden} hidden` : ''}{facades.length > 0 ? ` · facade ${facades.join(', ')}` : ''}
+            {layer.isScan ? 'from a scan · ' : ''}{layer.objects.length} objects · {!used ? `not used, the ${layer.isScan ? 'city data' : 'scan'} is` : !appstate.categorySwitches[layer.category].simulate.value ? 'not simulated (category off)' : layer.simulate.value ? `${simulated} simulated` : 'not simulated'}{hidden > 0 ? ` · ${hidden} hidden` : ''}{facades.length > 0 ? ` · facade ${facades.join(', ')}` : ''}
         </div>
         <ReportLine layer={layer} />
         <PlacementReport layer={layer} />
@@ -442,7 +468,7 @@ function FacadeSection() {
     </>;
 }
 
-const kindLabel = (kind: string) => kind === 'facade' ? 'facade model' : categoryLabels[categoryOfKind(kind)].toLowerCase();
+const kindLabel = (kind: string) => kind === 'facade' ? 'facade model' : kind === 'scan' ? 'from a scan' : categoryLabels[categoryOfKind(kind)].toLowerCase();
 
 function fileSize(bytes: number) {
     return bytes >= 1e6 ? `${(bytes / 1e6).toFixed(0)} MB` : `${Math.max(1, Math.round(bytes / 1e3))} kB`;
@@ -486,6 +512,10 @@ export function Environment() {
         <CategorySection category={ObstacleCategory.Road} />
         <CategorySection category={ObstacleCategory.Surface} />
         <CategorySection category={ObstacleCategory.Reconstruction} />
+
+        <Section id="scans" title="Scans" summary={appstate.scans.list.value.some(isWorking) ? 'working' : `${appstate.scans.list.value.length || 'none'}`}>
+            <ScanSection />
+        </Section>
 
         <Section id="facade" open title={categoryLabels[ObstacleCategory.Facade]} summary={facadeLoaded ? (appstate.facadeAlignment.value ? `aligned to ${appstate.facadeAlignment.value.buildingId}` : 'loaded') : 'none'}>
             <FacadeSection />

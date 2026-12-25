@@ -228,13 +228,16 @@ public sealed class TreeCatalogSource : IEnvironmentSource
 		return [minLon - margin, minLat - margin, maxLon + margin, maxLat + margin];
 	}
 
-	sealed class Sphere(double[] points, int[] triangles)
+	internal sealed class Sphere(double[] points, int[] triangles)
 	{
 		public readonly double[] Points = points;
 		public readonly int[] Triangles = triangles;
 	}
 
-	static readonly Lazy<Sphere> UnitSphere = new(() =>
+	static readonly Lazy<Sphere> UnitSphere = new(() => SphereOf(1));
+
+	/// <summary>A unit sphere of 20 x 4^<paramref name="level"/> triangles.</summary>
+	internal static Sphere SphereOf(int level)
 	{
 		var t = (1.0 + Math.Sqrt(5.0)) / 2.0;
 		var points = new List<(double X, double Y, double Z)>
@@ -250,23 +253,34 @@ public sealed class TreeCatalogSource : IEnvironmentSource
 			3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9,
 			4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1,
 		];
-		var middle = new Dictionary<(int, int), int>();
-		int Middle(int a, int b)
+		for (int step = 0; step < level; ++step)
 		{
-			var key = a < b ? (a, b) : (b, a);
-			if (middle.TryGetValue(key, out var index)) return index;
-			var (ax, ay, az) = points[a];
-			var (bx, by, bz) = points[b];
-			points.Add(((ax + bx) / 2, (ay + by) / 2, (az + bz) / 2));
-			middle[key] = points.Count - 1;
-			return points.Count - 1;
-		}
-		var triangles = new List<int>();
-		for (int f = 0; f < faces.Length; f += 3)
-		{
-			int a = faces[f], b = faces[f + 1], c = faces[f + 2];
-			int ab = Middle(a, b), bc = Middle(b, c), ca = Middle(c, a);
-			triangles.AddRange([a, ab, ca, b, bc, ab, c, ca, bc, ab, bc, ca]);
+			//on the sphere again, so that a further step divides evenly
+			for (int i = 0; step > 0 && i < points.Count; ++i)
+			{
+				var (x, y, z) = points[i];
+				var length = Math.Sqrt(x * x + y * y + z * z);
+				points[i] = (x / length, y / length, z / length);
+			}
+			var middle = new Dictionary<(int, int), int>();
+			int Middle(int a, int b)
+			{
+				var key = a < b ? (a, b) : (b, a);
+				if (middle.TryGetValue(key, out var index)) return index;
+				var (ax, ay, az) = points[a];
+				var (bx, by, bz) = points[b];
+				points.Add(((ax + bx) / 2, (ay + by) / 2, (az + bz) / 2));
+				middle[key] = points.Count - 1;
+				return points.Count - 1;
+			}
+			var triangles = new List<int>(4 * faces.Length);
+			for (int f = 0; f < faces.Length; f += 3)
+			{
+				int a = faces[f], b = faces[f + 1], c = faces[f + 2];
+				int ab = Middle(a, b), bc = Middle(b, c), ca = Middle(c, a);
+				triangles.AddRange([a, ab, ca, b, bc, ab, c, ca, bc, ab, bc, ca]);
+			}
+			faces = [.. triangles];
 		}
 		var flat = new double[points.Count * 3];
 		for (int i = 0; i < points.Count; ++i)
@@ -277,6 +291,6 @@ public sealed class TreeCatalogSource : IEnvironmentSource
 			flat[3 * i + 1] = -z / length;
 			flat[3 * i + 2] = y / length;
 		}
-		return new Sphere(flat, [.. triangles]);
-	});
+		return new Sphere(flat, faces);
+	}
 }

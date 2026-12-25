@@ -62,6 +62,8 @@ export class Obstacle extends BaseRequestObject
     layer: EnvironmentLayer | undefined;
     rotationY = signal(0);
     vertexAlbedo = false;
+    /** Changes with every in-place edit of the vertex colours. */
+    colorRevision = 0;
     /** Whether it is drawn at all, apart from the global "show obstacles" switch. */
     visible = signal(true);
     /**

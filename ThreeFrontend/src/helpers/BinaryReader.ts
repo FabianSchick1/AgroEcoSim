@@ -598,7 +598,7 @@ export default class BinaryReader {
      */
     readEnvironmentLayer(): EnvironmentLayerData {
         const version = this.readUInt8();
-        if (version !== 1)
+        if (version !== 1 && version !== 2)
             throw new Error(`Environment layer version ${version} is not one this build reads.`);
         const hash = this.readString();
         const category = this.readUInt8() as ObstacleCategory;
@@ -632,6 +632,8 @@ export default class BinaryReader {
                 indexCounts: [wall, roof, ground, other], height, groundHeight, roofType, parts,
             });
         }
-        return { version, hash, category, name, crs, anchorE, anchorN, anchorH, envelope, latitude, longitude, positions, indices, objects };
+        const appearance = version === 2 ? this.source.subarray(this.pos, this.pos += 4 * vertexCount) : undefined;
+        if (appearance && appearance.length !== 4 * vertexCount) throw new Error('The environment layer is incomplete.');
+        return { version, hash, category, name, crs, anchorE, anchorN, anchorH, envelope, latitude, longitude, positions, indices, objects, appearance };
     }
 }

@@ -41,6 +41,7 @@ public sealed class FmzkSource : IEnvironmentSource
 	public bool UsesExtent => true;
 	public bool UsesGround => true;
 	public bool UsesKind => true;
+	public bool Holds(ObstacleCategory category) => category is ObstacleCategory.Road or ObstacleCategory.Surface;
 	public long Bytes { get; }
 	readonly List<string> Classes;
 	readonly List<Shape> Shapes;

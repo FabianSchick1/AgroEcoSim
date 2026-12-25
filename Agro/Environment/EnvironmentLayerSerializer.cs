@@ -19,7 +19,7 @@ namespace Agro;
 /// (7-bit encoded byte length, then UTF-8):
 /// </para>
 /// <code>
-/// u8      version (1)
+/// u8      version (1, or 2 when the vertices have an appearance)
 /// string  hash, u8 category, string name, string crs ("" when unknown)
 /// f64     anchor easting, northing, height
 /// f64[6]  envelope: min E, N, H, max E, N, H
@@ -31,6 +31,7 @@ namespace Agro;
 ///           i32 vertexFirst, vertexCount, indexFirst
 ///           i32 wall, roof, ground, other index counts (in that storage order)
 ///           f32 height, f64 ground height, string roof type, i32 parts
+/// u8[4]   per vertex, version 2 only: red, green, blue, flags (1 guessed, 2 coloured)
 /// </code>
 /// <para>
 /// Vertices are floats relative to the ANCHOR, not to any scene's origin, so the blob is the
@@ -41,13 +42,14 @@ namespace Agro;
 public static class EnvironmentLayerSerializer
 {
 	public const byte Version = 1;
+	public const byte VersionWithAppearance = 2;
 
 	public static byte[] Serialize(EnvironmentDataset dataset)
 	{
 		using var stream = new MemoryStream(64 + dataset.Positions.Length * 4 + dataset.Indices.Length * 4 + dataset.Objects.Length * 64);
 		using var writer = new BinaryWriter(stream, Encoding.UTF8);
 
-		writer.Write(Version);
+		writer.Write(dataset.Appearance == null ? Version : VersionWithAppearance);
 		writer.Write(dataset.Hash);
 		writer.Write((byte)dataset.Category);
 		writer.Write(dataset.Name);
@@ -86,6 +88,7 @@ public static class EnvironmentLayerSerializer
 			writer.Write(item.RoofType);
 			writer.Write(item.Parts);
 		}
+		if (dataset.Appearance != null) writer.Write(dataset.Appearance);
 
 		writer.Flush();
 		return stream.ToArray();

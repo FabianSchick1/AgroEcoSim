@@ -43,6 +43,10 @@ services:
       #refers to it, so this must comfortably exceed the time between picking a file and pressing
       #Simulate. A 15 minute floor applies regardless.
       #- AGRO_RunStoreModelGraceHours=6
+      #Total bytes of uploaded scans to keep. They are never evicted: an upload that does not fit is refused.
+      #- AGRO_ScanStoreBytes=68719476736
+      #Cores a reconstruction may use. The default leaves a quarter of them to simulations.
+      #- AGRO_ReconstructionCores=12
   # mitsuba:
   #  image: agroecorender
   #  expose:

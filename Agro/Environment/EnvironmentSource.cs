@@ -27,6 +27,8 @@ public interface IEnvironmentSource
 	bool UsesExtent { get; }
 	bool UsesGround { get; }
 	bool UsesKind => false;
+	/// <summary>Whether the file has a layer of this kind.</summary>
+	bool Holds(ObstacleCategory category) => category == Category;
 	/// <summary>Whether the file does not say where it belongs, so that a placement has to.</summary>
 	bool UsesPlacement => false;
 	long Bytes { get; }
@@ -47,6 +49,8 @@ public sealed class EnvironmentReport
 	public double? Median { get; set; }
 	public double? P90 { get; set; }
 	public double? SignedMedian { get; set; }
+	/// <summary>For a layer that was made from a scan.</summary>
+	public ReconstructionReport? Reconstruction { get; set; }
 }
 
 /// <summary>
@@ -68,6 +72,8 @@ public static class EnvironmentFormats
 	/// <summary>Tried in this order.</summary>
 	public static readonly EnvironmentFormat[] All =
 	[
+		new([ObstacleCategory.Building, ObstacleCategory.Tree, ObstacleCategory.Terrain], "a reconstruction of a scan",
+			(source, _) => ReconstructionSource.Matches(source), (source, hash, name) => new ReconstructionSource(source, hash, name)),
 		new([ObstacleCategory.Road, ObstacleCategory.Surface], "a Shapefile ZIP of the Flächen-Mehrzweckkarte",
 			(source, _) => FmzkSource.IsZip(source), FmzkSource.Read),
 		new([ObstacleCategory.Building], "a CityGML building file",
@@ -123,7 +129,7 @@ public static class EnvironmentFormats
 	public static IEnvironmentSource Parse(byte[] source, string hash, string name, string? kind)
 	{
 		var format = FormatOf(source) ?? throw new InvalidDataException(
-			"This file is neither CityGML buildings, a GeoJSON tree catalogue, a DXF terrain model, a Shapefile ZIP nor a triangle mesh (GLB, glTF, OBJ, PLY, STL).");
+			"This file is neither CityGML buildings, a GeoJSON tree catalogue, a DXF terrain model, a Shapefile ZIP, a triangle mesh (GLB, glTF, OBJ, PLY, STL) nor a finished reconstruction.");
 		if (CategoryOfKind(kind) is { } expected && Array.IndexOf(format.Categories, expected) < 0)
 			throw new InvalidDataException($"This is {format.Description}, not {KindOf(expected)}. Drop it on {KindOf(format.Category)}.");
 		return format.Read(source, hash, name);
@@ -138,7 +144,7 @@ public static class EnvironmentFormats
 		if (options.Cutout != null) dataset = options.Cutout.Apply(dataset);
 		var variant = EnvironmentDataset.VariantOf(source.UsesPlacement ? options.Placement : null, options.Cutout);
 		//a source may hand out one dataset for every layer
-		if (dataset.Variant != variant) dataset = dataset.With(dataset.Positions, dataset.Indices, dataset.Objects);
+		if (dataset.Variant != variant) dataset = dataset.With(dataset.Positions, dataset.Indices, dataset.Objects, dataset.Appearance);
 		dataset.Variant = variant;
 		return dataset;
 	}

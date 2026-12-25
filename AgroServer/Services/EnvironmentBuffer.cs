@@ -91,8 +91,7 @@ public sealed class EnvironmentBuffer(IRunStore store) : IEnvironmentBuffer
         if (Recall("source:" + hash) is IEnvironmentSource known)
         {
             //parsed again only for its message, when the file was dropped on the wrong section
-            if (EnvironmentFormats.CategoryOfKind(kind) is { } expected && expected != known.Category
-                && !(known.UsesKind && expected == ObstacleCategory.Surface))
+            if (EnvironmentFormats.CategoryOfKind(kind) is { } expected && !known.Holds(expected))
                 EnvironmentFormats.Parse(source, hash, name, kind);
             parsed = known;
         }
@@ -155,7 +154,7 @@ public sealed class EnvironmentBuffer(IRunStore store) : IEnvironmentBuffer
             ? new EnvironmentReport
             {
                 Objects = r.Objects, Triangles = r.Triangles, OnTerrain = r.OnTerrain, OnBuildings = r.OnBuildings,
-                OnNothing = r.OnNothing, UnknownSize = r.UnknownSize, Drawn = r.Drawn,
+                OnNothing = r.OnNothing, UnknownSize = r.UnknownSize, Drawn = r.Drawn, Reconstruction = r.Reconstruction,
             }
             : new EnvironmentReport { Objects = dataset.Objects.Length, Triangles = dataset.TriangleCount };
         if (dataset.Category == ObstacleCategory.Terrain && check?.Length > 0)
@@ -164,7 +163,7 @@ public sealed class EnvironmentBuffer(IRunStore store) : IEnvironmentBuffer
             ground.Add(dataset);
             var buildings = new List<EnvironmentDataset>();
             foreach (var hash in check)
-                if (TryGet(new EnvironmentLayerKey(hash), out var building)) buildings.Add(building.Dataset);
+                if (TryGet(new EnvironmentLayerKey(hash, Crs: layer.Crs), out var building)) buildings.Add(building.Dataset);
             ground.CompareWithPlinths(buildings, report);
         }
         return report;
@@ -226,12 +225,13 @@ public sealed class EnvironmentBuffer(IRunStore store) : IEnvironmentBuffer
         if (ground.Length > 0)
         {
             model = new GroundModel();
-            foreach (var hash in ground)
+            foreach (var entry in ground)
             {
+                var (hash, kind) = EnvironmentLayerRequest.SplitGround(entry);
                 var groundSource = Source(hash) ?? throw new EnvironmentUnavailableException(
                     $"The ground ({hash[..Math.Min(12, hash.Length)]}) that '{source.Name}' stands on is no longer available on the server. Load it again.");
                 if (groundSource.UsesGround) continue;
-                model.Add(Derive(new EnvironmentLayerKey(hash, layer.Extent, null, layer.Crs), groundSource).Dataset);
+                model.Add(Derive(new EnvironmentLayerKey(hash, layer.Extent, null, layer.Crs, kind), groundSource).Dataset);
             }
         }
 
@@ -239,9 +239,9 @@ public sealed class EnvironmentBuffer(IRunStore store) : IEnvironmentBuffer
         {
             Extent = extent, Ground = model, Crs = crs, Category = category, Placement = placement, Cutout = layer.Cutout,
         });
-        var entry = new EnvironmentEntry(dataset, EnvironmentLayerSerializer.Serialize(dataset));
-        Remember(key, entry, entry.Bytes);
-        return entry;
+        var result = new EnvironmentEntry(dataset, EnvironmentLayerSerializer.Serialize(dataset));
+        Remember(key, result, result.Bytes);
+        return result;
     }
 
     static void Log(IEnvironmentSource source) =>

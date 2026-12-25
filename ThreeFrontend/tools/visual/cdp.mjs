@@ -94,7 +94,8 @@ export function collectDiagnostics(page) {
       const d = msg.params.exceptionDetails;
       logs.push({ level: 'exception', text: d.exception?.description || d.text });
     } else if (msg.method === 'Log.entryAdded') {
-      logs.push({ level: msg.params.entry.level, text: msg.params.entry.text });
+      const { level, text, url } = msg.params.entry;
+      logs.push({ level, text: url ? `${text} ${url}` : text });
     }
   });
   return logs;

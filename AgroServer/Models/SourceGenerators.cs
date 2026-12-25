@@ -47,6 +47,9 @@ namespace AgroServer.Models;
 [JsonSerializable(typeof(LayerAlignment))]
 [JsonSerializable(typeof(LayerPlacement))]
 [JsonSerializable(typeof(LayerCutout))]
+[JsonSerializable(typeof(ScanRecord))]
+[JsonSerializable(typeof(ScanRecord[]))]
+[JsonSerializable(typeof(ScanStartRequest))]
 // Hub arguments and completion results are resolved by their runtime type.
 [JsonSerializable(typeof(string))]
 [JsonSerializable(typeof(bool))]

@@ -29,7 +29,8 @@ public class SimulationController// : ControllerBase
     }
 
     [RequiresUnreferencedCode("SimulationController")]
-    public static void Map(RouteGroupBuilder api, IConfiguration configuration, ISimulationUploadService uploadService, ITerrainBuffer terrainBuffer, ISeedsBuffer seedsBuffer, IRunStore runStore, IEnvironmentBuffer environmentBuffer)
+    public static void Map(RouteGroupBuilder api, IConfiguration configuration, ISimulationUploadService uploadService, ITerrainBuffer terrainBuffer, ISeedsBuffer seedsBuffer, IRunStore runStore, IEnvironmentBuffer environmentBuffer,
+        ScanStore scans, ReconstructionRunner reconstructions)
     {
         api.MapGet("/", () => Results.Ok());
 
@@ -261,6 +262,7 @@ public class SimulationController// : ControllerBase
         });
 
         DatasetController.Map(api, terrainBuffer, runStore, environmentBuffer);
+        ReconstructionController.Map(api, scans, reconstructions);
 
         //An environment dataset: the surrounding buildings, as a CityGML file.
         //
@@ -277,7 +279,8 @@ public class SimulationController// : ControllerBase
             {
                 var layer = DatasetController.LayerOf(null, extent, ground, crs, kind, null, cutout);
                 var entry = environmentBuffer.Add(source, kind ?? "buildings", string.IsNullOrWhiteSpace(name) ? "buildings" : name, layer);
-                runStore.Shelve(entry.Dataset.Hash, EnvironmentFormats.KindOf(entry.Dataset.Category), name ?? "", source.LongLength);
+                var shelf = entry.Dataset.Report?.Reconstruction != null ? ReconstructionRunner.LibraryKind : EnvironmentFormats.KindOf(entry.Dataset.Category);
+                runStore.Shelve(entry.Dataset.Hash, shelf, name ?? "", source.LongLength);
                 return Results.Bytes(entry.Blob, "application/octet-stream");
             }
             catch (EnvironmentUnavailableException e) { return Results.Text(e.Message, statusCode: StatusCodes.Status409Conflict); }
@@ -291,13 +294,13 @@ public class SimulationController// : ControllerBase
             var datasets = new List<EnvironmentDataset>();
             foreach (var hash in request.Hashes ?? [])
             {
-                if (!environmentBuffer.TryGet(hash, out var entry))
+                if (!environmentBuffer.TryGet(new EnvironmentLayerKey(hash, Crs: request.Crs), out var entry))
                     return Results.Text($"The server no longer has the building layer {hash}. Drop the file again.", statusCode: StatusCodes.Status409Conflict);
                 datasets.Add(entry.Dataset);
             }
             GroundModel? terrain = null;
             foreach (var hash in request.Terrain ?? [])
-                if (environmentBuffer.TryGet(new EnvironmentLayerKey(hash, request.Extent, null, datasets.Count > 0 ? datasets[0].Crs : null), out var entry))
+                if (environmentBuffer.TryGet(new EnvironmentLayerKey(hash, request.Extent, null, datasets.Count > 0 ? datasets[0].Crs : null, "terrain"), out var entry))
                     (terrain ??= new()).Add(entry.Dataset);
             try { return Results.Ok(FacadeAlignment.Align(datasets, request, terrain)); }
             catch (InvalidDataException e) { return Results.Text(e.Message, statusCode: StatusCodes.Status400BadRequest); }

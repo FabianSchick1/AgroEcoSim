@@ -376,3 +376,17 @@ the large `P001`–`P006` panels are unmeasured context and share a plane with t
 Counting distinct Z coordinates across the model does not measure separation of overlapping
 surfaces. Nor does the number of pixels changed by moving the camera isolate flicker: ordinary
 silhouette motion changes pixels too. Check interior colours against a geometry reference.
+
+## cityscan.mjs - do point clouds become buildings, trees and ground?
+
+    PARTS=scan,source,facade,reload,run,local node cityscan.mjs "http://localhost:8080/?debughook=1"
+
+Drops a cloud on the page, starts its reconstruction and checks what arrives: the three layers, the marks on guessed
+parts, the switch between the scan and the city's data, the facade on either wall, a reload, a stored run that is opened
+again, and a cloud without coordinates. `BACKEND` names the server, `PARTS` picks some of the checks.
+
+Serve `scan.laz` (coloured, with map coordinates, around FAV11) and `tile79.gml` beside the build; `local.ply`,
+`facade.obj`, `site.json` and `fmzk.zip` are used when they are there. The server must hold no scans before. The harness
+deletes those it made.
+
+Node 20 has no `WebSocket` of its own: `node --experimental-websocket cityscan.mjs ...`.

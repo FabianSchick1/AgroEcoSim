@@ -63,8 +63,12 @@ public sealed class LayerCutout
 		var positions = new List<double>(dataset.Positions.Length);
 		var indices = new List<int>(dataset.Indices.Length);
 		var objects = new List<EnvironmentObject>(dataset.Objects.Length);
-		var known = new Dictionary<(long, long, long), int>();
+		var known = new Dictionary<(long, long, long, int), int>();
 		var changed = false;
+		var colours = dataset.Appearance;
+		var appearance = colours == null ? null : new List<byte>(colours.Length);
+		//the triangle being cut, whose colours the new corners get
+		int from0 = 0, from1 = 0, from2 = 0;
 
 		foreach (var item in dataset.Objects)
 		{
@@ -75,6 +79,7 @@ public sealed class LayerCutout
 			};
 			var shift = result.VertexFirst - item.VertexFirst;
 			for (int i = 3 * item.VertexFirst; i < 3 * (item.VertexFirst + item.VertexCount); ++i) positions.Add(dataset.Positions[i]);
+			appearance?.AddRange(colours.AsSpan(4 * item.VertexFirst, 4 * item.VertexCount));
 
 			var affected = only == null || only.Contains(item.Id);
 			known.Clear();
@@ -87,6 +92,7 @@ public sealed class LayerCutout
 					int a = dataset.Indices[at], b = dataset.Indices[at + 1], c = dataset.Indices[at + 2];
 					if (affected)
 					{
+						(from0, from1, from2) = (a, b, c);
 						Point pa = ToBox(a), pb = ToBox(b), pc = ToBox(c);
 						if (!Outside(pa.U, pb.U, pc.U, halfU) && !Outside(pa.V, pb.V, pc.V, halfV) && !Outside(pa.W, pb.W, pc.W, halfW)
 							&& Cut([pa, pb, pc], halfU, halfV, halfW, Emit))
@@ -102,9 +108,13 @@ public sealed class LayerCutout
 			}
 			result.VertexCount = positions.Count / 3 - result.VertexFirst;
 			if (result.IndexCount > 0) objects.Add(result);
-			else positions.RemoveRange(3 * result.VertexFirst, positions.Count - 3 * result.VertexFirst);
+			else
+			{
+				positions.RemoveRange(3 * result.VertexFirst, positions.Count - 3 * result.VertexFirst);
+				appearance?.RemoveRange(4 * result.VertexFirst, appearance.Count - 4 * result.VertexFirst);
+			}
 		}
-		return changed ? dataset.With([.. positions], [.. indices], [.. objects]) : dataset;
+		return changed ? dataset.With([.. positions], [.. indices], [.. objects], appearance?.ToArray()) : dataset;
 
 		void Emit(List<Point> polygon)
 		{
@@ -120,13 +130,40 @@ public sealed class LayerCutout
 		int Vertex(Point p)
 		{
 			double e = E + p.U * ue + p.V * ve, n = N + p.U * un + p.V * vn, h = middle + p.W;
-			var key = ((long)Math.Round(e * 1000.0), (long)Math.Round(n * 1000.0), (long)Math.Round(h * 1000.0));
+			//surfaces of different colours do not share a corner
+			var look = colours == null ? 0 : Look(p);
+			var key = ((long)Math.Round(e * 1000.0), (long)Math.Round(n * 1000.0), (long)Math.Round(h * 1000.0), look);
 			if (!known.TryGetValue(key, out var index))
 			{
 				known[key] = index = positions.Count / 3;
 				positions.Add(e); positions.Add(n); positions.Add(h);
+				appearance?.AddRange(BitConverter.GetBytes(look));
 			}
 			return index;
+		}
+
+		int Look(Point p)
+		{
+			//by closeness to the triangle's corners; it is small where colours are measured
+			Span<double> weight = stackalloc double[3];
+			ReadOnlySpan<int> corner = [from0, from1, from2];
+			double sum = 0;
+			for (int i = 0; i < 3; ++i)
+			{
+				var q = ToBox(corner[i]);
+				double u = p.U - q.U, v = p.V - q.V, w = p.W - q.W;
+				sum += weight[i] = 1 / (u * u + v * v + w * w + 1e-9);
+			}
+			Span<byte> look = stackalloc byte[4];
+			for (int k = 0; k < 3; ++k)
+			{
+				double value = 0;
+				for (int i = 0; i < 3; ++i) value += weight[i] * colours![4 * corner[i] + k];
+				look[k] = (byte)Math.Round(value / sum);
+			}
+			var nearest = weight[0] >= weight[1] && weight[0] >= weight[2] ? from0 : weight[1] >= weight[2] ? from1 : from2;
+			look[3] = colours![4 * nearest + 3];
+			return BitConverter.ToInt32(look);
 		}
 	}
 

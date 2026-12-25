@@ -68,6 +68,14 @@ public sealed class EnvironmentDataset
 	public int[] Indices { get; }
 	public EnvironmentObject[] Objects { get; }
 
+	/// <summary>Four bytes per vertex, or null for a dataset that only has a shape: red, green, blue, and
+	/// <see cref="Guessed"/> and <see cref="Coloured"/>. All three colours are 0 where none is known.</summary>
+	public byte[]? Appearance { get; init; }
+	/// <summary>The vertex closes a gap; nothing was measured there.</summary>
+	public const byte Guessed = 1;
+	/// <summary>The colour is a measured one.</summary>
+	public const byte Coloured = 2;
+
 	/// <summary>Min easting, northing, height, then max, of the geometry actually read.</summary>
 	public double[] Envelope { get; }
 
@@ -154,8 +162,8 @@ public sealed class EnvironmentDataset
 	}
 
 	/// <summary>The same dataset with part of its geometry replaced.</summary>
-	internal EnvironmentDataset With(double[] positions, int[] indices, EnvironmentObject[] objects) =>
-		new(Hash, Name, Category, Crs, positions, indices, objects, ForcedEars, DegeneratePolygons, Envelope) { Report = Report };
+	internal EnvironmentDataset With(double[] positions, int[] indices, EnvironmentObject[] objects, byte[]? appearance) =>
+		new(Hash, Name, Category, Crs, positions, indices, objects, ForcedEars, DegeneratePolygons, Envelope) { Report = Report, Appearance = appearance };
 
 	/// <summary>
 	/// The dataset in another coordinate system; itself when it is already in that one or either of them is unknown.
@@ -181,7 +189,7 @@ public sealed class EnvironmentDataset
 				envelope[1] = Math.Min(envelope[1], n); envelope[4] = Math.Max(envelope[4], n);
 			}
 		}
-		return new(Hash, Name, Category, crs, positions, Indices, Objects, ForcedEars, DegeneratePolygons, envelope) { Report = Report };
+		return new(Hash, Name, Category, crs, positions, Indices, Objects, ForcedEars, DegeneratePolygons, envelope) { Report = Report, Appearance = Appearance };
 	}
 
 	/// <summary>

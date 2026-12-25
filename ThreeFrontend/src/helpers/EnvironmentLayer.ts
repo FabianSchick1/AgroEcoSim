@@ -1,9 +1,10 @@
 import { Signal, signal } from "@preact/signals";
 import { Obstacle, ObstacleGroup } from "./Obstacle";
 import { makeSelectionPalette } from "../render/core/SelectionPalette";
-import { fromHex, RGB } from "../render/core/Color";
+import { fromHex, RGB, srgbToLinear } from "../render/core/Color";
 import { ObstacleCategory } from "./ObstacleCategory";
 import { rotateY } from "../render/core/GroupPicker";
+import type { ReconstructionReport } from "./Scans";
 
 export { ObstacleCategory, rotateY };
 
@@ -46,6 +47,8 @@ export type EnvironmentReport = {
     median: number | null;
     p90: number | null;
     signedMedian: number | null;
+    /** For a layer that was reconstructed from a scan. */
+    reconstruction?: ReconstructionReport | null;
 };
 
 /** Base colour of an imported layer, by category. */
@@ -183,7 +186,12 @@ export type EnvironmentLayerData = {
     positions: Float32Array;
     indices: number[];
     objects: EnvironmentObjectInfo[];
+    /** Red, green, blue and `AppearanceFlags` per vertex. Only layers from a scan have it. */
+    appearance?: Uint8Array;
 };
+
+/** What the scan says about a vertex. Mirrors the constants of `EnvironmentDataset`. */
+export const AppearanceFlags = { guessed: 1, coloured: 2 };
 
 /** One object of a layer in the editor: what the blob says plus what the user set. */
 export class EnvironmentObject {
@@ -243,6 +251,8 @@ export class EnvironmentLayer {
     placement: LayerPlacement | undefined;
     cutout: LayerCutout | undefined;
     alignment: LayerAlignment | undefined;
+    /** The scan's colours; see `EnvironmentLayerData.appearance`. */
+    private readonly appearance: Uint8Array | undefined;
     /** The switches of a layer whose dataset could not be fetched, kept for when it can. */
     kept: Partial<EnvironmentLayerDescriptor> | undefined;
     report = signal<EnvironmentReport | undefined>(undefined);
@@ -266,6 +276,7 @@ export class EnvironmentLayer {
         this.longitude = data.longitude;
         this.objects = data.objects.map((info, i) => new EnvironmentObject(info, i));
         this.blob = blob;
+        this.appearance = data.appearance;
 
         if (data.positions.length > 0 && data.indices.length > 0) {
             const obstacle = new Obstacle('mesh', 0, 0, 0, 0, 0, 0, 0, 0, data.positions, data.indices);
@@ -290,8 +301,29 @@ export class EnvironmentLayer {
                 paintClasses(obstacle.meshData.colors, data);
                 obstacle.vertexAlbedo = true;
             }
+            if (data.appearance && obstacle.meshData?.colors) {
+                if (data.category !== ObstacleCategory.Tree) paintClasses(obstacle.meshData.colors, data);
+                this.plain = obstacle.meshData.colors.slice();
+                obstacle.vertexAlbedo = true;
+                paintScan(obstacle.meshData.colors, this.plain, data.appearance, false);
+            }
             this.obstacle = obstacle;
         }
+    }
+
+    /** Colours for what the scan gives none. */
+    private plain: Float32Array | undefined;
+
+    /** Whether this layer comes from a scan, and not from the city's data. */
+    get isScan() { return this.appearance !== undefined || this.kept?.scan === true; }
+
+    /** Marks the parts the scan does not show, whose shape was guessed, or gives them their own colour back. */
+    markGuessed(on: boolean) {
+        const o = this.obstacle;
+        if (!o?.meshData?.colors || !this.appearance || !this.plain) return;
+        paintScan(o.meshData.colors, this.plain, this.appearance, on);
+        ++o.colorRevision;
+        o.display.value = o.display.peek() + 1;
     }
 
     /** A layer known only by its description: its dataset is no longer on the server. */
@@ -503,6 +535,27 @@ function paintClasses(colors: Float32Array, data: EnvironmentLayerData) {
     }
 }
 
+//no roof, wall or plant has this colour
+const guessedColor = fromHex("#a3249c");
+/**
+ * Photographed colours already contain the light of that day, and the viewport adds its own: 3.2 times the
+ * colour from above and 1.8 times on a wall. Halfway between the two, this gives back about what was photographed.
+ */
+const SCAN_EXPOSURE = 0.4;
+const linearOfByte = Float32Array.from({ length: 256 }, (_, i) => SCAN_EXPOSURE * srgbToLinear(i / 255));
+
+function paintScan(colors: Float32Array, plain: Float32Array, appearance: Uint8Array, markGuessed: boolean) {
+    const mark = [guessedColor.r, guessedColor.g, guessedColor.b];
+    for (let v = 0; 4 * v < appearance.length; ++v) {
+        const flags = appearance[4 * v + 3];
+        const share = markGuessed && (flags & AppearanceFlags.guessed) !== 0 ? 0.75 : 0;
+        for (let k = 0; k < 3; ++k) {
+            const own = (flags & AppearanceFlags.coloured) !== 0 ? linearOfByte[appearance[4 * v + k]] : plain[3 * v + k];
+            colors[3 * v + k] = own + share * (mark[k] - own);
+        }
+    }
+}
+
 function paintTrees(colors: Float32Array, data: EnvironmentLayerData) {
     const p = data.positions;
     for (const o of data.objects) {
@@ -550,6 +603,8 @@ export type EnvironmentLayerDescriptor = {
     placement?: LayerPlacement;
     cutout?: LayerCutout;
     alignment?: LayerAlignment;
+    /** It comes from a scan. Only said when it does. */
+    scan?: boolean;
 };
 
 export function describeLayer(layer: EnvironmentLayer): EnvironmentLayerDescriptor {
@@ -568,6 +623,7 @@ export function describeLayer(layer: EnvironmentLayer): EnvironmentLayerDescript
         placement: layer.kept?.placement ?? layer.placement,
         cutout: layer.kept?.cutout ?? layer.cutout,
         alignment: layer.kept?.alignment ?? layer.alignment,
+        scan: layer.isScan || undefined,
     };
 }
 

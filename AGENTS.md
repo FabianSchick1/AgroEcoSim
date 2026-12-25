@@ -606,9 +606,8 @@ doubles. A dataset in other coordinates carries a `LayerPlacement`:
   scale alone is 12 cm over 300 m.
 
 **Registration** (`Agro/Environment/Registration/`) sees only an `ISurfaceSource`: points with normals
-and an area per point. That is the seam for other kinds of data. **A point cloud reader has to supply
-points and normals and nothing else**; a raster has to supply a surface. A new file format is one
-entry in `EnvironmentFormats` (detect, read, possible categories).
+and an area per point. That is the seam for other kinds of data; a scan without coordinates is placed through it as
+well. A new file format is one entry in `EnvironmentFormats` (detect, read, possible categories).
 
 1. A frame file (`FrameDocument`: `matrix`, `*matrix_row_major` or `offset`; or a `.prj`) is checked
    against the buildings. Within 15 cm at the farthest corner it is kept unchanged (`declared`):
@@ -630,6 +629,77 @@ drawn nor simulated.
 `Cutout` is a box on the map (`LayerCutout`: position, bearing, width, depth, bottom, top) taken out of
 a layer, triangles clipped at its faces. `Objects` limits it to some objects: the facade building in
 the city model, everything in a reconstruction. Moving the scene by hand moves the box along.
+
+### Buildings, trees and ground from a scan
+
+`Agro/Environment/Reconstruction/` turns a point cloud (LAS, LAZ, PLY, text; optionally photos for the colour) into
+an **alternative to the city's data**: ordinary Building, Tree and Terrain layers, simplified for light, collision and
+drawing. This is not the category `Reconstruction`, which holds uploaded meshes as they are. The plan and its
+decisions are in `reconstruction-plan.md`.
+
+    Agro --reconstruct scan.laz [more files] [--city tile.gml] [--extent e0,n0,e1,n1] [--focus e,n] [--crs EPSG:31256] --output scan.agrecon
+
+- **One result file, three layers.** `ReconstructionSource` (`.agrecon`) yields `buildings`, `trees` and `terrain` of one
+  hash, told apart by `kind` like the two layers of an FMZK file. A kind the scan has nothing of answers 404. Runs name
+  the result and never the scan, so the scan's files can be deleted at any time.
+- **Server.** `/Simulation/scans`: `ScanStore` streams the files to `<runstore>/scans/<id>/` (`AGRO_ScanStoreBytes`, 64 GB; an
+  upload that does not fit is refused, nothing is evicted), `ReconstructionRunner` works on one scan at a time with three
+  quarters of the cores (`AGRO_ReconstructionCores`). The job belongs to the scan, not to the connection. The result goes
+  to the dataset library as kind `scan`.
+- **Which source counts.** City data and scan show the same houses. `appstate.isActive(layer)` picks one per category
+  (`helpers/LayerSources.ts`): the only one loaded, else the chosen one. Only the active one is simulated, stood on, aligned to
+  and used as the extent; the other is still listed in the request, with `Simulate: false`. A stored request does not carry
+  the choice, so `readOrigin` derives it from what was simulated. Switching the buildings aligns the facade again, where it
+  stands (`alignFacade(true)`): a building marked earlier would pull it to the middle of its longest wall.
+- **Ground entries carry a kind for a scan**: `Ground: ["<hash>:terrain", "<hash>:buildings"]`. `SplitGround` reads them.
+- **Blob version 2** has four bytes per vertex at its end: red, green, blue and flags (1 guessed, 2 coloured). Layers without
+  an appearance stay at version 1, byte for byte. Changed colours reach the renderers through `Obstacle.colorRevision`.
+- **The facade's box is cut out of all three layers**, of every object, unlike the city model where only the facade
+  building is cut: in a scan the box may touch several houses.
+
+How the shape is found (`Reconstructor` runs the stages):
+
+1. `ThinnedCloud`: one point per cell of 5 cm near the point of interest, 10 and 20 cm further out, at most 30 million.
+2. Placed by its coordinates. Without any, by `LayerRegistration` on the city model; without that, refused.
+3. `GroundSurface`: the lowest surfaces that run on without a step. Under buildings it is interpolated and marked as guessed.
+4. `SurfaceElements`, `ScanPlanes`: flat patches of 30 cm, joined to planes. `Foliage` takes crowns out again: photogrammetry
+   closes them to lumps that are as smooth as roofs, but no part of a lump is flat over a few metres.
+5. `BuildingBuilder`: wall lines split the map into cells (`MapPartition`), a minimum cut decides which are inside, each
+   gets its roof. Buildings are closed by construction. Houses are split by the city model's footprints, or at steps of the
+   roof. The city model's shape is used where the scan shows nothing.
+6. `WallRelief`: balconies, bays and cornices as boxes of surface kind "other", so that aligning a facade only sees the wall.
+7. `TreeBuilder`: a trunk and a closed crown of up to 320 triangles that follows the points. A tree has to show that it is
+   one: ground around it and a crown seen from most sides (`ShownByFoliage`). Without that, bits of roofs in a scan from the
+   street became 91 trees with as much crown as the 142 real ones; now 11 are left, and 1 of the real ones is lost.
+8. `ColourSpread`: the median colour of the points around a vertex. `PhotoColours` only for clouds that have none, with
+   `cameras.txt` and `images.txt` as COLMAP writes them.
+
+What was measured (synthetic scans of tiles 105079 + 105080, 500 x 500 m, and points sampled from `E2500_N339500`):
+
+- **From above, 30.6 M points:** 22 to 34 s, 2.4 GB. Walls that were seen: median 2 mm, 92 % within 10 cm, 97 % within
+  30 cm; roofs 98 and 99 %; footprints overlap by 99.4 %; no open edge. Ground 99 % within 10 cm. 93 % of the trees found, 76 %
+  of them within 0.5 m, heights 95 %. The missing walls are narrow light wells and steps between roofs.
+- **From the street only:** walls 96 % and roofs 97 % within 10 cm with the city model. Without it 89 and 92 %, footprint
+  overlap 87 %, and roofs and backs are marked as guessed. 87 % of the trees found, 88 % of them within 0.5 m.
+- **The real mesh, 24 M points:** 44 s, 3.7 GB, 204 to 212 houses depending on the point of interest, 518 trees, 670,000
+  triangles. Roof heights differ from the CityGML by 0.06 m in the median, 97 % by less than 0.5 m. Without coordinates it
+  is found 12 cm off.
+- **FAV11 on the scan:** same building, wall within 0.2 m. Direction within 0.03 degrees of the CityGML on synthetic scans, 0.23
+  on the real mesh (240.13 against 239.90) and 0.09 when the city model's footprints were used.
+- **Light on the 394 trays, 1 June:** 1,897 Wh/m2 with the scan, 1,895 with the city model, 2,182 with neither.
+
+Traps:
+
+- **Altemiq's LAZ library reads wrong colours** and Unofficial.laszip writes broken files of point format 8. The latter reads
+  everything correctly and is used (LGPL-2.1); `PointWriters` writes format 7. City3D, PolyFit and roofer are GPL.
+- **The result must not depend on the number of cores.** Sums over points are ordered; the self-test compares one core with all.
+- **Scan colours contain the light of their day**, and the viewport adds its own: 3.2 times the colour from above, 1.8 times on
+  a wall. `SCAN_EXPOSURE` takes that out, or every light facade is white.
+- **On a scan the wall's direction is the line its surfaces stand on**, not the mean of their normals
+  (`FacadeAlignment.AlongSurface`). A scan joins the centimetre steps of a front to longer walls that face 0.6 degrees
+  elsewhere. City models keep the old way, number for number.
+- **A `Scans` client sees a scan finish only if it saw it work before.** `start` therefore notes it as waiting at once: a
+  small scan is done before the next question.
 
 ### For the renderer of full-resolution reconstructions
 
@@ -697,6 +767,12 @@ What these data showed:
 | Same scene, no plants, 1 June, light on the trays with the building left out, whole and cut | The cut-out frees the facade | Trays below 100 Wh/m2: 14, 161 and 15; mean 1,966, 1,911 and 1,964 Wh/m2 |
 | A layer without `Placement` and `Cutout` | Nothing changed | Blobs and frames byte-identical to before |
 | `tools/visual/reconstruction.mjs` (also serve `mesh.glb`, `frame.json`, `fav11_seeds_P001.json`; all optional) | Meshes, facade size, reload, rerun | A copy of the buildings in cm is found, a mirrored one refused; the facade is cut out, fitted and back; a reload gives the same picture; a fork gives the same frames |
+| `Agro --reconstruction-selftest` (30 s, no data needed) | Readers, ground, houses, relief, trees, colours, refusals | All `ok`; the same bytes twice and on one core; 25 closed houses, 14 of 14 balconies, 36 of 36 trees; a street-only scan marks 97 % of its roofs as guessed; every bad input refused with a reason |
+| Synthetic scans of both tiles, `ScanSimulator`, from above and from the street, with and without the city model | Accuracy against a known truth | The numbers above, within a few tenths of a per cent |
+| Points sampled from `E2500_N339500/mesh.glb` | Real photogrammetry | 204 to 212 houses, about 520 trees, none on the church tower, under 800,000 triangles, median roof difference under 0.1 m |
+| Light on the FAV11 trays, 1 June, scan against city model, facade cut out of both | The scan can replace the city model | Means within 1 %; per tray p5 -20, median -1, p95 +43 Wh/m2 |
+| Every other layer, `EnvironmentLayerSerializer` | Nothing changed | Blob version 1, byte-identical to before |
+| `tools/visual/cityscan.mjs`, both backends (serve `scan.laz`, `tile79.gml`; optional `local.ply`, `facade.obj`, `site.json`, `fmzk.zip`) | Scans in the viewport | A dropped cloud is reconstructed and appears without other data; guessed parts can be marked and unmarked; the switch changes picture, request, ground of the roads and alignment; a reload and a fork bring everything back; without coordinates it is refused, or placed on the city model |
 | Layer placed with a rotation, `tests/environmentLayer.test.ts` | Frontend and server agree | Every vertex through the model matrix equals `toScene`; rotation 0 gives the identity; picking a rotated layer finds the object |
 
 ## Useful code map

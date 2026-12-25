@@ -798,7 +798,7 @@ public class RunStore : IRunStore, IDisposable
         if (request?.Environment == null || request.Environment.Length == 0) return null;
         var result = new List<string>();
         foreach (var layer in request.Environment)
-            foreach (var hash in (layer.Ground ?? []).Prepend(layer.Hash))
+            foreach (var hash in (layer.Ground ?? []).Select(entry => EnvironmentLayerRequest.SplitGround(entry).Hash).Prepend(layer.Hash))
                 if (!string.IsNullOrEmpty(hash) && IsSafeId(hash) && !result.Contains(hash, StringComparer.OrdinalIgnoreCase))
                     result.Add(hash.ToLowerInvariant());
         return result.Count > 0 ? result : null;

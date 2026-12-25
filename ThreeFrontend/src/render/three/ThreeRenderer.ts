@@ -674,6 +674,11 @@ export class ThreeRenderer implements IViewportRenderer {
                     material.vertexColors = obstacle.vertexAlbedo;
                     material.needsUpdate = true;
                 }
+                if (mesh.userData.colorRevision !== obstacle.colorRevision) {
+                    const attribute = geometry.getAttribute('color');
+                    if (attribute) attribute.needsUpdate = true;
+                    mesh.userData.colorRevision = obstacle.colorRevision;
+                }
                 if (layout) {
                     //A single material ignores groups, so the visible prefix is a draw range.
                     geometry.clearGroups();
